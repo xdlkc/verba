@@ -19,7 +19,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
-use futures_util::stream::{self, Stream, StreamExt};
+use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -42,6 +42,7 @@ fn next_uid(prefix: &str) -> String {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DraftSubtitle {
+    pub utterance_id: Option<String>,
     pub speaker: String,
     pub src: String,
     pub dst: Option<String>,
@@ -69,6 +70,8 @@ pub enum ServerEvent {
     LineUpdated {
         session_id: String,
         line: TranscriptLine,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        summary: Option<SessionSummary>,
     },
     #[serde(rename_all = "camelCase")]
     NotesUpdated {
@@ -92,7 +95,8 @@ pub struct LiveState {
     pub draft: Option<DraftSubtitle>,
     pub draft_seq: HashMap<String, u64>,
     pub draft_in_flight: HashSet<String>,
-    pub last_draft_text: HashMap<String, String>,
+    pub pending_drafts: HashMap<String, DraftSubtitle>,
+    pub last_draft_dst: HashMap<String, (String, String)>,
     pub last_note_at: Option<DateTime<Utc>>,
     pub notes_running: bool,
     pub rejected_fixes: HashSet<String>,
@@ -105,6 +109,7 @@ pub struct AppState {
     pub loom: LoomClient,
     pub loom_status: RwLock<LoomStatus>,
     pub live: Mutex<LiveState>,
+    translating: Mutex<HashSet<(String, String, String)>>,
     pub events_tx: broadcast::Sender<ServerEvent>,
 }
 
@@ -132,6 +137,7 @@ impl AppState {
             loom: LoomClient::new(),
             loom_status: RwLock::new(initial_status),
             live: Mutex::new(live),
+            translating: Mutex::default(),
             events_tx,
         })
     }
@@ -209,11 +215,16 @@ impl AppState {
         src_snapshot: String,
         kind: TranslateKind,
     ) {
+        let key = (session_id, line_id, src_snapshot);
+        if !self.translating.lock().await.insert(key.clone()) {
+            return;
+        }
         let state = Arc::clone(self);
         tokio::spawn(async move {
             let _ = state
-                .translate_and_apply_line(&session_id, &line_id, &src_snapshot, kind, true)
+                .translate_and_apply_line(&key.0, &key.1, &key.2, kind, true)
                 .await;
+            state.translating.lock().await.remove(&key);
         });
     }
 
@@ -242,50 +253,7 @@ impl AppState {
             if line.src != src_snapshot {
                 return Ok(None);
             }
-            let recent: Vec<String> = session.lines[..idx]
-                .iter()
-                .rev()
-                .take(3)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .map(|l| l.shown())
-                .collect();
-            let following: Vec<String> = session.lines[idx + 1..]
-                .iter()
-                .take(2)
-                .map(|l| l.shown())
-                .collect();
-            let topic = session
-                .notes
-                .as_ref()
-                .and_then(|n| n.title.clone())
-                .or_else(|| {
-                    if session.renamed == Some(true) {
-                        Some(session.title.clone())
-                    } else {
-                        None
-                    }
-                });
-            let glossary = session
-                .notes
-                .as_ref()
-                .map(notes::glossary_lines)
-                .unwrap_or_default();
-            let summary = session
-                .notes
-                .as_ref()
-                .map(|n| n.summary.clone())
-                .filter(|s| !s.is_empty());
-
-            let ctx = FixContext {
-                topic,
-                words: settings.vocab_prompt_lines(),
-                recent,
-                following,
-                summary,
-                glossary,
-            };
+            let ctx = subtitle_context(session, idx, &line.speaker, line.voice, &settings, false);
             (line, ctx)
         };
 
@@ -352,40 +320,43 @@ impl AppState {
 
         let updated_line = {
             let mut store = self.store.lock().await;
-            let still_matches = store
-                .get(session_id)
-                .and_then(|s| s.lines.iter().find(|l| l.id == line_id))
-                .is_some_and(|l| l.src == src_snapshot);
-            if !still_matches {
+            let Some(current) = store
+                .get_mut(session_id)
+                .and_then(|s| s.lines.iter_mut().find(|l| l.id == line_id))
+            else {
+                return Ok(None);
+            };
+            if current.src != src_snapshot
+                || current.shown() != source_text
+                || current.voice != line.voice
+                || current.speaker != line.speaker
+            {
                 return Ok(None);
             }
-            if allow_fixes {
-                let existing = store
-                    .get(session_id)
-                    .and_then(|s| s.lines.iter().find(|l| l.id == line_id))
-                    .and_then(|l| l.fixes.clone())
-                    .unwrap_or_default();
-                let merged = correction::merge_fixes(&existing, &auto_fixes);
-                let _ = store.set_fixes(session_id, line_id, merged);
+            let existing = current.fixes.as_deref().unwrap_or_default();
+            let fixes = correction::merge_fixes(existing, &auto_fixes);
+            let new_applied = fixes
+                .iter()
+                .any(|f| f.is_applied() && !existing.contains(f));
+            if allow_fixes && !fixes.is_empty() {
+                current.fixes = Some(fixes);
             }
-            let _ = store.set_translation(session_id, line_id, outcome.translation);
+            if kind != TranslateKind::Recheck || current.dst.is_none() || new_applied {
+                current.dst = Some(outcome.translation);
+            }
+            let updated = current.clone();
             store
-                .get(session_id)
-                .and_then(|s| s.lines.iter().find(|l| l.id == line_id))
-                .cloned()
+                .save(session_id)
+                .map_err(|e| LoomError::Parse(e.to_string()))?;
+            Some(updated)
         };
 
         if let Some(ref line) = updated_line {
             self.emit(ServerEvent::LineUpdated {
                 session_id: session_id.to_string(),
                 line: line.clone(),
+                summary: None,
             });
-            if let Some(session) = self.store.lock().await.get(session_id).cloned() {
-                self.emit(ServerEvent::SessionUpdated {
-                    session_id: session_id.to_string(),
-                    session,
-                });
-            }
         }
 
         Ok(updated_line)
@@ -489,15 +460,152 @@ impl AppState {
         pairs: Vec<(String, String)>,
         allow_fixes: bool,
     ) -> usize {
-        stream::iter(pairs.into_iter().map(|(lid, src)| async move {
-            self.translate_and_apply_line(session_id, &lid, &src, TranslateKind::File, allow_fixes)
-                .await
-                .is_ok()
-        }))
-        .buffer_unordered(4)
-        .filter(|ok| futures_util::future::ready(*ok))
-        .count()
-        .await
+        // Translate in transcript order so each following line sees the preceding translation.
+        let mut translated = 0;
+        for (id, src) in pairs {
+            if let Ok(Some(_)) = self.translate_and_apply_line(session_id, &id, &src, TranslateKind::File, allow_fixes).await {
+                translated += 1;
+            }
+        }
+        translated
+    }
+}
+
+fn subtitle_context(
+    session: &Session,
+    idx: usize,
+    speaker: &str,
+    voice: Option<i32>,
+    settings: &AppSettings,
+    draft: bool,
+) -> FixContext {
+    let label = |speaker: &str, voice: Option<i32>| {
+        if speaker == "me" {
+            return "我".to_owned();
+        }
+        voice
+            .map(|v| {
+                session
+                    .voice_names
+                    .as_ref()
+                    .and_then(|n| n.get(&v.to_string()))
+                    .cloned()
+                    .unwrap_or_else(|| format!("说话人{v}"))
+            })
+            .unwrap_or_else(|| "对方".into())
+    };
+    let aligned = |l: &TranscriptLine| {
+        let mut text = format!("[{}] {}", label(&l.speaker, l.voice), l.shown());
+        if let Some(dst) = &l.dst {
+            text.push_str(" => ");
+            text.push_str(dst);
+        }
+        text
+    };
+    let notes = session.notes.as_ref();
+    let mut words = settings.vocab_prompt_lines();
+    if draft {
+        words.truncate(12);
+    }
+    FixContext {
+        speaker: Some(label(speaker, voice)),
+        topic: notes
+            .and_then(|n| n.title.clone())
+            .or_else(|| (session.renamed == Some(true)).then(|| session.title.clone())),
+        recent: session.lines[idx.saturating_sub(if draft { 2 } else { 4 })..idx]
+            .iter()
+            .map(aligned)
+            .collect(),
+        following: session
+            .lines
+            .iter()
+            .skip(idx + 1)
+            .take(2)
+            .map(aligned)
+            .collect(),
+        summary: notes.map(|n| n.summary.clone()),
+        glossary: notes.map(notes::glossary_lines).unwrap_or_default(),
+        words,
+    }
+}
+
+fn close_draft(source: &str, final_text: &str) -> bool {
+    let normalize = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+    };
+    let a = normalize(source);
+    let b = normalize(final_text);
+    !a.is_empty()
+        && (a.starts_with(&b) || b.starts_with(&a))
+        && a.len().min(b.len()) * 5 >= a.len().max(b.len()) * 4
+}
+
+async fn translate_drafts(
+    state: Arc<AppState>,
+    sid: String,
+    mut draft: DraftSubtitle,
+    mut seq: u64,
+) {
+    loop {
+        let settings = state.settings.read().await.clone();
+        let ctx = state.store.lock().await.get(&sid).map(|s| {
+            subtitle_context(
+                s,
+                s.lines.len(),
+                &draft.speaker,
+                draft.voice,
+                &settings,
+                true,
+            )
+        });
+        let translation = if settings.draft_translate
+            && let Some(model) = state.ensure_translate_model().await
+        {
+            translate_via_loom(
+                &state.loom,
+                &settings,
+                &model,
+                &draft.src,
+                &draft.src_lang,
+                &draft.dst_lang,
+                TranslateKind::Draft,
+                ctx.as_ref(),
+            )
+            .await
+            .ok()
+        } else {
+            None
+        };
+        let mut live = state.live.lock().await;
+        if live.session_id.as_ref() != Some(&sid) {
+            return;
+        }
+        let latest_seq = live.draft_seq.get(&draft.speaker).copied();
+        if latest_seq != Some(seq) {
+            if let Some(latest) = live.pending_drafts.get(&draft.speaker) {
+                draft = latest.clone();
+                seq = latest_seq.expect("pending drafts have a sequence");
+                continue;
+            }
+        } else if let Some(out) = translation {
+            live.last_draft_dst.insert(
+                draft.speaker.clone(),
+                (draft.src.clone(), out.translation.clone()),
+            );
+            if let Some(cur) = &mut live.draft
+                && cur.speaker == draft.speaker
+            {
+                cur.dst = Some(out.translation);
+                state.emit(ServerEvent::DraftUpdated {
+                    draft: Some(cur.clone()),
+                });
+            }
+        }
+        live.draft_in_flight.remove(&draft.speaker);
+        return;
     }
 }
 
@@ -544,6 +652,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(handle_get_session)
                 .patch(handle_patch_session)
                 .delete(handle_delete_session),
+        )
+        .route(
+            "/api/sessions/{id}/lines/{line_id}",
+            axum::routing::patch(handle_line_speaker),
         )
         .route("/api/sessions/{id}/notes", post(handle_generate_notes))
         .route("/api/sessions/{id}/retranslate", post(handle_retranslate_session))
@@ -1003,7 +1115,8 @@ async fn handle_listen_start(
         live.draft = None;
         live.draft_seq.clear();
         live.draft_in_flight.clear();
-        live.last_draft_text.clear();
+        live.pending_drafts.clear();
+        live.last_draft_dst.clear();
         live.last_note_at = None;
         live.notes_running = false;
     }
@@ -1037,7 +1150,8 @@ async fn handle_listen_stop(
         live.draft = None;
         live.draft_seq.clear();
         live.draft_in_flight.clear();
-        live.last_draft_text.clear();
+        live.pending_drafts.clear();
+        live.last_draft_dst.clear();
     }
     state.emit(ServerEvent::DraftUpdated { draft: None });
 
@@ -1077,6 +1191,8 @@ async fn handle_listen_stop(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PieceRequest {
+    pub utterance_id: Option<String>,
+    pub session_id: Option<String>,
     pub text: String,
     #[serde(default = "default_speaker")]
     pub speaker: String,
@@ -1113,7 +1229,7 @@ async fn handle_listen_piece(
 ) -> Response {
     let (session_id, src_override, dst_override) = {
         let live = state.live.lock().await;
-        if !live.listening {
+        if !live.listening || (req.session_id.is_some() && live.session_id != req.session_id) {
             return (
                 StatusCode::CONFLICT,
                 Json(json!({ "error": "not currently listening" })),
@@ -1162,6 +1278,7 @@ async fn handle_listen_piece(
 
     if !req.is_final {
         let draft = DraftSubtitle {
+            utterance_id: req.utterance_id.clone(),
             speaker: req.speaker.clone(),
             src: cleaned.clone(),
             dst: None,
@@ -1173,21 +1290,25 @@ async fn handle_listen_piece(
         };
         let should_translate_draft = {
             let mut live = state.live.lock().await;
+            if live.session_id.as_ref() != Some(&session_id) {
+                return StatusCode::CONFLICT.into_response();
+            }
             let seq = live.draft_seq.entry(req.speaker.clone()).or_insert(0);
             *seq += 1;
             let seq_val = *seq;
-            let prev_dst = live
-                .draft
-                .as_ref()
-                .filter(|d| d.speaker == req.speaker)
-                .and_then(|d| d.dst.clone());
-            let mut next_draft = draft.clone();
-            next_draft.dst = prev_dst;
-            live.draft = Some(next_draft.clone());
-            live.last_draft_text
-                .insert(req.speaker.clone(), cleaned.clone());
+            if live.pending_drafts.get(&req.speaker).is_some_and(|prev| {
+                prev.utterance_id != draft.utterance_id
+                    || prev.voice != draft.voice
+                    || prev.src_lang != draft.src_lang
+                    || prev.dst_lang != draft.dst_lang
+            }) {
+                live.last_draft_dst.remove(&req.speaker);
+            }
+            live.pending_drafts
+                .insert(req.speaker.clone(), draft.clone());
+            live.draft = Some(draft.clone());
             state.emit(ServerEvent::DraftUpdated {
-                draft: Some(next_draft),
+                draft: Some(draft.clone()),
             });
 
             if settings.draft_translate
@@ -1201,65 +1322,46 @@ async fn handle_listen_piece(
             }
         };
 
-        if let Some(_seq_val) = should_translate_draft {
-            let bg = Arc::clone(&state);
-            let speaker = req.speaker.clone();
-            let text_copy = cleaned.clone();
-            let src_copy = src_lang.clone();
-            let dst_copy = dst_lang.clone();
-            tokio::spawn(async move {
-                if let Some(model) = bg.ensure_translate_model().await {
-                    let st = bg.settings.read().await.clone();
-                    if let Ok(out) = translate_via_loom(
-                        &bg.loom,
-                        &st,
-                        &model,
-                        &text_copy,
-                        &src_copy,
-                        &dst_copy,
-                        TranslateKind::Draft,
-                        None,
-                    )
-                    .await
-                    {
-                        let mut live = bg.live.lock().await;
-                        live.draft_in_flight.remove(&speaker);
-                        if let Some(ref mut cur) = live.draft
-                            && cur.speaker == speaker {
-                                cur.dst = Some(out.translation);
-                                let d = Some(cur.clone());
-                                drop(live);
-                                bg.emit(ServerEvent::DraftUpdated { draft: d });
-                            }
-                    } else {
-                        bg.live.lock().await.draft_in_flight.remove(&speaker);
-                    }
-                } else {
-                    bg.live.lock().await.draft_in_flight.remove(&speaker);
-                }
-            });
+        if let Some(seq) = should_translate_draft {
+            tokio::spawn(translate_drafts(
+                state.clone(),
+                session_id,
+                draft.clone(),
+                seq,
+            ));
         }
 
         return Json(json!({ "draft": draft })).into_response();
     }
 
     // Finalized utterance
-    let fuller_text = {
+    let (fuller_text, provisional) = {
         let mut live = state.live.lock().await;
-        let prev_draft = live.last_draft_text.remove(&req.speaker).unwrap_or_default();
+        if live.session_id.as_ref() != Some(&session_id) {
+            return StatusCode::CONFLICT.into_response();
+        }
+        let prev = live.pending_drafts.remove(&req.speaker);
+        let cached = live.last_draft_dst.remove(&req.speaker);
+        let matching = prev.filter(|d| {
+            d.utterance_id == req.utterance_id
+                && d.voice == req.voice
+                && d.src_lang == src_lang
+                && d.dst_lang == dst_lang
+        });
+        let fuller = matching
+            .as_ref()
+            .map_or_else(|| cleaned.clone(), |d| heard::fuller(&cleaned, &d.src));
         if live
             .draft
             .as_ref()
             .is_some_and(|d| d.speaker == req.speaker)
         {
             live.draft = None;
+            state.emit(ServerEvent::DraftUpdated { draft: None });
         }
-        live.draft_in_flight.remove(&req.speaker);
-        let sq = live.draft_seq.entry(req.speaker.clone()).or_insert(0);
-        *sq += 1;
-        heard::fuller(&cleaned, &prev_draft)
+        *live.draft_seq.entry(req.speaker.clone()).or_default() += 1;
+        (fuller, matching.and(cached))
     };
-    state.emit(ServerEvent::DraftUpdated { draft: None });
 
     let parts = split_sentences(&fuller_text);
     let mut touched_lines: Vec<TranscriptLine> = Vec::new();
@@ -1267,6 +1369,14 @@ async fn handle_listen_piece(
 
     {
         let mut store = state.store.lock().await;
+        if store.live_id.as_ref() != Some(&session_id) {
+            return StatusCode::CONFLICT.into_response();
+        }
+        if req.via.as_deref() == Some("room")
+            && let Some(session) = store.get_mut(&session_id)
+        {
+            session.room = Some(true);
+        }
         for (idx, part) in parts.into_iter().enumerate() {
             let cut = if idx == 0 {
                 req.cut.unwrap_or(false)
@@ -1285,21 +1395,24 @@ async fn handle_listen_piece(
                 });
 
             if should_merge
-                && let Some(last) = store.get(&session_id).and_then(|s| s.lines.last()).cloned() {
-                    let mut merged = last.clone();
-                    merged.src = heard::join(&last.src, &part);
-                    merged.dst = None;
-                    let _ = store.replace_last_line(&session_id, merged.clone());
-                    touched_lines.push(merged);
-                    continue;
-                }
+                && let Some(last) = store.get(&session_id).and_then(|s| s.lines.last()).cloned()
+            {
+                let mut merged = last.clone();
+                merged.src = heard::join(&last.src, &part);
+                let _ = store.replace_last_line(&session_id, merged.clone());
+                touched_lines.push(merged);
+                continue;
+            }
 
             let line = TranscriptLine {
                 id: next_uid("ln"),
                 t,
                 speaker: req.speaker.clone(),
+                dst: provisional
+                    .as_ref()
+                    .filter(|(src, _)| close_draft(src, &part))
+                    .map(|(_, dst)| dst.clone()),
                 src: part,
-                dst: None,
                 src_lang: src_lang.clone(),
                 dst_lang: dst_lang.clone(),
                 voice: req.voice,
@@ -1315,26 +1428,31 @@ async fn handle_listen_piece(
             let pos = session.lines.iter().position(|l| l.id == first_touched.id)?;
             if pos >= 1 {
                 let prev = &session.lines[pos - 1];
-                if (first_touched.t - prev.t).abs() <= 12.0 {
+                if (first_touched.t - prev.t).abs() <= 12.0
+                    && (prev.dst.is_none()
+                        || (settings.live_fix_enabled && !heard::terminal_punctuation(&prev.src)))
+                {
                     return Some((prev.id.clone(), prev.src.clone()));
                 }
             }
             None
         });
 
-        if let Some(session) = store.get(&session_id).cloned() {
-            state.emit(ServerEvent::SessionUpdated {
+        let summary = store.get(&session_id).map(SessionSummary::from_session);
+        for (idx, line) in touched_lines.iter().enumerate() {
+            state.emit(ServerEvent::LineUpdated {
                 session_id: session_id.clone(),
-                session,
+                line: line.clone(),
+                summary: if idx + 1 == touched_lines.len() {
+                    summary.clone()
+                } else {
+                    None
+                },
             });
         }
     }
 
     for line in &touched_lines {
-        state.emit(ServerEvent::LineUpdated {
-            session_id: session_id.clone(),
-            line: line.clone(),
-        });
         state
             .spawn_line_translation(
                 session_id.clone(),
@@ -1346,14 +1464,14 @@ async fn handle_listen_piece(
     }
 
     if let Some((prev_id, prev_src)) = prev_for_recheck {
-        let bg_state = Arc::clone(&state);
-        let sid = session_id.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(400)).await;
-            let _ = bg_state
-                .translate_and_apply_line(&sid, &prev_id, &prev_src, TranslateKind::Sentence, true)
-                .await;
-        });
+        state
+            .spawn_line_translation(
+                session_id.clone(),
+                prev_id,
+                prev_src,
+                TranslateKind::Recheck,
+            )
+            .await;
     }
 
     state.maybe_trigger_live_notes(session_id).await;
@@ -1547,6 +1665,56 @@ async fn handle_retranslate_session(
     let succeeded = state.translate_lines_batch(&id, pairs, false).await;
 
     Json(json!({ "total": total, "translated": succeeded })).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LineSpeaker {
+    speaker: String,
+    voice: Option<i32>,
+    voice_name: Option<String>,
+}
+
+async fn handle_line_speaker(
+    State(state): State<Arc<AppState>>,
+    AxumPath((id, line_id)): AxumPath<(String, String)>,
+    Json(req): Json<LineSpeaker>,
+) -> Response {
+    if !matches!(
+        (req.speaker.as_str(), req.voice),
+        ("me", None) | ("them", Some(1..=8))
+    ) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let mut store = state.store.lock().await;
+    let Some(session) = store.get_mut(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(line) = session.lines.iter_mut().find(|l| l.id == line_id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    line.speaker = req.speaker;
+    line.voice = req.voice;
+    if let (Some(voice), Some(name)) = (req.voice, req.voice_name) {
+        let names = session.voice_names.get_or_insert_with(HashMap::new);
+        if name.trim().is_empty() {
+            names.remove(&voice.to_string());
+        } else {
+            names.insert(voice.to_string(), name.trim().to_owned());
+        }
+    }
+    let updated = session.clone();
+    if let Err(e) = store.save(&id) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+    }
+    state.emit(ServerEvent::SessionUpdated {
+        session_id: id,
+        session: updated.clone(),
+    });
+    state.emit(ServerEvent::SessionsChanged);
+    drop(store);
+    state.maybe_auto_export().await;
+    Json(updated).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -1774,6 +1942,9 @@ async fn handle_import_begin(
 #[serde(rename_all = "camelCase")]
 struct ImportPieceRequest {
     text: String,
+    #[serde(default = "default_speaker")]
+    speaker: String,
+    voice: Option<i32>,
     t: f64,
     lang: Option<String>,
 }
@@ -1806,26 +1977,28 @@ async fn handle_import_piece(
                 .get(&id)
                 .and_then(|s| s.lines.last())
                 .is_some_and(|last| {
-                    last.src_lang == src_lang && heard::continues(&last.src, &part, req.t - last.t, false)
+                    last.speaker == req.speaker
+                        && last.voice == req.voice
+                        && last.src_lang == src_lang
+                        && heard::continues(&last.src, &part, req.t - last.t, false)
                 });
-            if should_merge
-                && let Some(last) = store.get(&id).and_then(|s| s.lines.last()).cloned() {
-                    let mut merged = last.clone();
-                    merged.src = heard::join(&last.src, &part);
-                    merged.dst = None;
-                    let _ = store.replace_last_line(&id, merged.clone());
-                    created.push(merged);
-                    continue;
-                }
+            if should_merge && let Some(last) = store.get(&id).and_then(|s| s.lines.last()).cloned()
+            {
+                let mut merged = last.clone();
+                merged.src = heard::join(&last.src, &part);
+                let _ = store.replace_last_line(&id, merged.clone());
+                created.push(merged);
+                continue;
+            }
             let line = TranscriptLine {
                 id: next_uid("imp"),
                 t: req.t,
-                speaker: "them".to_string(),
+                speaker: req.speaker.clone(),
                 src: part,
                 dst: None,
                 src_lang: src_lang.clone(),
                 dst_lang: dst_lang.clone(),
-                voice: None,
+                voice: req.voice,
                 via: Some("file".to_string()),
                 fixes: None,
             };
@@ -2058,6 +2231,208 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         (format!("http://{addr}/v1"), dir)
+    }
+
+    async fn api(
+        app: &Router,
+        method: &str,
+        path: &str,
+        body: serde_json::Value,
+    ) -> serde_json::Value {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let res = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{path}");
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn imports_keep_voices_separate_and_notes_respect_user_names() {
+        let dir = TempDir::new().unwrap();
+        let state = AppState::new(dir.path().into());
+        let app = build_router(state.clone());
+        let started = api(
+            &app,
+            "POST",
+            "/api/import/begin",
+            json!({
+                "fileName":"meeting.wav", "sourcePath":"meeting.wav", "durationSeconds":40
+            }),
+        )
+        .await;
+        let sid = started["session"]["id"].as_str().unwrap();
+        let path = format!("/api/import/{sid}/piece");
+        api(
+            &app,
+            "POST",
+            &path,
+            json!({"text":"I am Alice", "t":1, "voice":1}),
+        )
+        .await;
+        api(
+            &app,
+            "POST",
+            &path,
+            json!({"text":"and I am Jane", "t":2, "voice":2}),
+        )
+        .await;
+        api(
+            &app,
+            "POST",
+            &path,
+            json!({"text":"from design", "t":2.4, "voice":2}),
+        )
+        .await;
+        let legacy = api(&app, "POST", &path, json!({"text":"welcome back", "t":3})).await;
+        let line = legacy["lines"][0]["id"].as_str().unwrap();
+        let updated = api(
+            &app,
+            "PATCH",
+            &format!("/api/sessions/{sid}/lines/{line}"),
+            json!({"voice":1, "speaker":"them", "voiceName":"Al"}),
+        )
+        .await;
+        assert_eq!(updated["lines"].as_array().unwrap().len(), 3);
+        assert_eq!(updated["lines"][1]["src"], "and I am Jane from design");
+        assert_eq!(updated["lines"][2]["voice"], 1);
+        assert_eq!(updated["lines"][2]["t"].as_f64(), Some(3.0));
+        let hints = notes::parse_notes(
+            r#"{"summary":"Introductions", "speakerNames":{"1":"Alice","2":"Jane","3":"Ghost"}}"#,
+            &[1.0, 2.0, 3.0],
+            1.0,
+        )
+        .unwrap();
+        state.store.lock().await.set_notes(sid, hints).unwrap();
+        let saved = SessionStore::open(dir.path());
+        let names = saved.get(sid).unwrap().voice_names.as_ref().unwrap();
+        assert_eq!(names.get("1").unwrap(), "Al");
+        assert_eq!(names.get("2").unwrap(), "Jane");
+        assert!(!names.contains_key("3"));
+    }
+
+    #[tokio::test]
+    async fn draft_worker_coalesces_and_discards_delayed_results_across_finals() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("hub.key"), "local-test").unwrap();
+        let state = AppState::new(dir.path().into());
+        let (calls_tx, mut calls) = tokio::sync::mpsc::unbounded_channel();
+        let mock = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let tx = calls_tx.clone();
+                async move {
+                    let (response, rx) = tokio::sync::oneshot::channel::<String>();
+                    tx.send((
+                        body["messages"][0]["content"].as_str().unwrap().to_owned(),
+                        response,
+                    ))
+                    .unwrap();
+                    Json(json!({"choices":[{"message":{"content":rx.await.unwrap()}}]}))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, mock).await.unwrap();
+        });
+        {
+            let mut settings = state.settings.write().await;
+            settings.loom_url = url;
+            settings.loom_data_dir = dir.path().display().to_string();
+            settings.live_fix_enabled = false;
+            settings.draft_translate = true;
+        }
+        state.loom_status.write().await.active_translate_model = Some("local".into());
+        let app = build_router(state.clone());
+        api(&app, "POST", "/api/listen/start", json!({})).await;
+        let piece = |id: &str, src: &str, final_piece: bool| {
+            json!({
+                "utteranceId":id, "speaker":"them", "voice":1, "isFinal":final_piece, "lang":"en", "text":src
+            })
+        };
+        let path = "/api/listen/piece";
+        let timeout = Duration::from_secs(3);
+        api(&app, "POST", path, piece("one", "First thought", false)).await;
+        let (_, old_response) = tokio::time::timeout(timeout, calls.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        api(&app, "POST", path, piece("one", "First thought.", true)).await;
+        let (_, final_response) = tokio::time::timeout(timeout, calls.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut events = state.events_tx.subscribe();
+        final_response.send("第一个想法。".into()).unwrap();
+        tokio::time::timeout(timeout, async {
+            while !matches!(
+                events.recv().await.unwrap(),
+                ServerEvent::LineUpdated { .. }
+            ) {}
+        })
+        .await
+        .unwrap();
+        api(&app, "POST", path, piece("two", "We opened", false)).await;
+        api(
+            &app,
+            "POST",
+            path,
+            piece("two", "We opened two pull requests", false),
+        )
+        .await;
+        old_response.send("过期译文".into()).unwrap();
+        let (prompt, latest) = tokio::time::timeout(timeout, calls.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(prompt.contains("[说话人1] First thought. => 第一个想法。"));
+        assert!(prompt.ends_with("Subtitle: We opened two pull requests"));
+        assert!(
+            state
+                .live
+                .lock()
+                .await
+                .draft
+                .as_ref()
+                .unwrap()
+                .dst
+                .is_none()
+        );
+        latest.send("我们提了两个 PR".into()).unwrap();
+        tokio::time::timeout(timeout, async {
+            loop {
+                if let ServerEvent::DraftUpdated { draft: Some(d) } = events.recv().await.unwrap()
+                    && d.dst.is_some()
+                {
+                    assert_eq!(d.dst.as_deref(), Some("我们提了两个 PR"));
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let final_line = api(
+            &app,
+            "POST",
+            path,
+            piece("two", "We opened two pull requests.", true),
+        )
+        .await;
+        assert_eq!(final_line["lines"][0]["dst"], "我们提了两个 PR");
+        let (prompt, final_response) = tokio::time::timeout(timeout, calls.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(prompt.contains("[说话人1] First thought. => 第一个想法。"));
+        final_response.send("我们提交了两个 PR。".into()).unwrap();
     }
 
     #[tokio::test]

@@ -141,12 +141,16 @@ struct SessionDetail: Codable, Identifiable, Equatable {
     }
 
     func speakerLabel(for line: TranscriptLine) -> String {
-        if line.speaker == "me" { return "我" }
-        if let v = line.voice {
+        speakerLabel(speaker: line.speaker, voice: line.voice, via: line.via)
+    }
+
+    func speakerLabel(speaker: String, voice: Int?, via: String?) -> String {
+        if speaker == "me" { return "我" }
+        if let v = voice {
             if let named = voiceNames?[String(v)], !named.isEmpty { return named }
             return "说话人 \(v)"
         }
-        if line.via == "room" { return "现场" }
+        if via == "room" { return "现场" }
         return "对方"
     }
 }
@@ -168,6 +172,7 @@ struct SessionSummary: Codable, Identifiable, Equatable {
 }
 
 struct DraftSubtitle: Codable, Equatable {
+    let utteranceId: String?
     let speaker: String
     let src: String
     var dst: String?
@@ -314,13 +319,13 @@ enum ServerEvent: Decodable {
     case loomStatus(LoomStatus)
     case settingsUpdated(AppSettings)
     case draftUpdated(DraftSubtitle?)
-    case lineUpdated(sessionId: String, line: TranscriptLine)
+    case lineUpdated(sessionId: String, line: TranscriptLine, summary: SessionSummary?)
     case notesUpdated(sessionId: String, notes: MeetingNotes)
     case sessionUpdated(sessionId: String, session: SessionDetail)
     case sessionsChanged
 
     enum CodingKeys: String, CodingKey {
-        case type, status, settings, draft, sessionId, line, notes, session
+        case type, status, settings, draft, sessionId, line, notes, session, summary
     }
 
     init(from decoder: Decoder) throws {
@@ -338,7 +343,8 @@ enum ServerEvent: Decodable {
         case "lineUpdated":
             self = .lineUpdated(
                 sessionId: try c.decode(String.self, forKey: .sessionId),
-                line: try c.decode(TranscriptLine.self, forKey: .line)
+                line: try c.decode(TranscriptLine.self, forKey: .line),
+                summary: try c.decodeIfPresent(SessionSummary.self, forKey: .summary)
             )
         case "notesUpdated":
             self = .notesUpdated(
@@ -544,13 +550,30 @@ final class BackendClient {
         return try await request("POST", path: "api/listen/stop", body: Body(keepEmptyWithAudio: keepEmptyWithAudio, generateFinalNotes: generateFinalNotes))
     }
 
-    func postPiece(text: String, speaker: String, isFinal: Bool, lang: String, via: String, cut: Bool, t: Double? = nil) async throws {
+    func postPiece(_ draft: DraftSubtitle, sessionId: String, isFinal: Bool, cut: Bool) async throws -> [TranscriptLine] {
         struct Body: Encodable {
-            let text: String; let speaker: String; let isFinal: Bool
-            let lang: String; let via: String; let cut: Bool; let t: Double?
+            let text: String
+            let speaker: String
+            let isFinal: Bool
+            let lang: String
+            let via: String?
+            let cut: Bool
+            let t: Double
+            let voice: Int?
+            let sessionId: String
+            let utteranceId: String?
         }
-        let body = Body(text: text, speaker: speaker, isFinal: isFinal, lang: lang, via: via, cut: cut, t: t)
-        _ = try await rawData("POST", path: "api/listen/piece", jsonData: try encoder.encode(body))
+        let body = Body(text: draft.src, speaker: draft.speaker, isFinal: isFinal, lang: draft.srcLang,
+                        via: draft.via, cut: cut, t: draft.t, voice: draft.voice, sessionId: sessionId, utteranceId: draft.utteranceId)
+        struct Result: Decodable { let lines: [TranscriptLine]? }
+        let result: Result = try await request("POST", path: "api/listen/piece", body: body)
+        return result.lines ?? []
+    }
+
+    func assignSpeaker(id: String, lineId: String, voice: Int?, name: String?) async throws -> SessionDetail {
+        struct Body: Encodable { let speaker: String; let voice: Int?; let voiceName: String? }
+        return try await request("PATCH", path: "api/sessions/\(id)/lines/\(lineId)",
+                                 body: Body(speaker: voice == nil ? "me" : "them", voice: voice, voiceName: name))
     }
 
     func getSession(id: String) async throws -> SessionDetail {
@@ -560,11 +583,6 @@ final class BackendClient {
     func renameSession(id: String, title: String) async throws -> SessionDetail {
         struct Body: Encodable { let title: String }
         return try await request("PATCH", path: "api/sessions/\(id)", body: Body(title: title))
-    }
-
-    func setVoiceName(id: String, voice: Int, name: String) async throws -> SessionDetail {
-        struct Body: Encodable { let voice: Int; let voiceName: String }
-        return try await request("PATCH", path: "api/sessions/\(id)", body: Body(voice: voice, voiceName: name))
     }
 
     func setHasAudio(id: String, hasAudio: Bool) async throws -> SessionDetail {
@@ -608,9 +626,9 @@ final class BackendClient {
         return try await request("POST", path: "api/import/begin", body: Body(fileName: fileName, sourcePath: sourcePath, recordedAt: recordedAt, durationSeconds: durationSeconds))
     }
 
-    func postImportPiece(sessionId: String, text: String, t: Double, lang: String) async throws {
-        struct Body: Encodable { let text: String; let t: Double; let lang: String }
-        _ = try await rawData("POST", path: "api/import/\(sessionId)/piece", jsonData: try encoder.encode(Body(text: text, t: t, lang: lang)))
+    func postImportPiece(sessionId: String, text: String, t: Double, lang: String, voice: Int?, speaker: String = "them") async throws {
+        struct Body: Encodable { let text: String; let t: Double; let lang: String; let voice: Int?; let speaker: String }
+        _ = try await rawData("POST", path: "api/import/\(sessionId)/piece", jsonData: try encoder.encode(Body(text: text, t: t, lang: lang, voice: voice, speaker: speaker)))
     }
 
     func finishImport(sessionId: String, generateNotes: Bool, translateAll: Bool) async throws -> ImportFinishResponse {

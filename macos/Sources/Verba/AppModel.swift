@@ -67,17 +67,15 @@ final class AppModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
     private let roomMic = RoomMic()
     private var sysSpeech: OnDeviceSpeechStream?
     private var roomSpeech: OnDeviceSpeechStream?
-    private let langDetector = LanguageDetector()
-    private var lastAutoSwitchAt = Date.distantPast
-    private var currentActiveLang = "en"
-    private var lastDraftSentAt = Date.distantPast
-    private var draftSendInFlight = false
-    private var lastLocalDraftAt = Date.distantPast
-    private var lastFinalPostTask: Task<Void, Never>?
+    private var pieceSender: LivePieceSender?
+    private var captureID: String?
+    private var changingCapture = false
+    private var tapRestart: Task<Void, Never>?
+    private var roomStartOffset = 0.0
 
     private var player: AVAudioPlayer?
     private var playbackTimer: Timer?
-    private var notesTicker: Task<Void, Never>?
+
     private var bootStarted = false
 
     // Window callbacks wired by VerbaApp
@@ -124,7 +122,7 @@ final class AppModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
             dataDir = state.dataDir
             listening = state.listening
             liveSession = state.liveSession
-            draft = state.draft
+            if captureID == nil { draft = state.draft }
             loomStatus = state.loom
             recentCalls = state.recentCalls
             settings = state.settings
@@ -151,21 +149,19 @@ final class AppModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
             settings = updated
             onOverlayUpdated?()
         case .draftUpdated(let d):
-            if let d {
-                if var cur = draft, cur.speaker == d.speaker, cur.src.count > d.src.count {
-                    cur.dst = d.dst ?? cur.dst
-                    draft = cur
-                } else {
-                    draft = d
+            if captureID != nil {
+                if let d, let current = draft, current.utteranceId == d.utteranceId,
+                   current.voice == d.voice, current.srcLang == d.srcLang, current.src.hasPrefix(d.src), let translation = d.dst {
+                    draft?.dst = translation
                 }
-                markSpeechActivity()
-            } else if !listening || Date().timeIntervalSince(lastLocalDraftAt) > 0.35 {
-                draft = nil
+            } else {
+                draft = d
             }
             onOverlayUpdated?()
-        case .lineUpdated(let sid, let line):
-            markSpeechActivity()
+        case .lineUpdated(let sid, let line, let summary):
+            if let summary, let idx = sessions.firstIndex(where: { $0.id == sid }) { sessions[idx] = summary }
             if liveSession?.id == sid {
+                markSpeechActivity()
                 if let idx = liveSession?.lines.firstIndex(where: { $0.id == line.id }) {
                     liveSession?.lines[idx] = line
                 } else {
@@ -233,6 +229,9 @@ final class AppModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     func startListening() async {
+        guard !changingCapture, !listening else { return }
+        changingCapture = true
+        defer { changingCapture = false }
         lastError = nil
         if !engineReady {
             engineReady = await backend.ensureRunning()
@@ -260,12 +259,23 @@ final class AppModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
             liveSession = started.session
             selectedSessionId = started.session.id
             selectedSession = started.session
-            lastDraftSentAt = .distantPast
-            draftSendInFlight = false
-            lastFinalPostTask = nil
-
-            let initialLang = settings.sourceLang == "auto" ? "en" : settings.sourceLang
-            currentActiveLang = initialLang
+            let sid = started.session.id
+            captureID = sid
+            latestLocal.removeAll()
+            pieceSender = LivePieceSender { [weak self] piece, final, cut in
+                guard let self else { return }
+                do {
+                    let lines = try await backend.postPiece(piece, sessionId: sid, isFinal: final, cut: cut)
+                    for line in lines {
+                        // SSE can beat the HTTP response with a corrected or translated version.
+                        if let current = liveSession?.lines.first(where: { $0.id == line.id }),
+                           current.src == line.src || !line.src.hasPrefix(current.src) { continue }
+                        handleServerEvent(.lineUpdated(sessionId: sid, line: line, summary: nil))
+                    }
+                } catch { lastError = error.localizedDescription }
+                if final && draft?.utteranceId == piece.utteranceId { draft = nil; onOverlayUpdated?() }
+            }
+            let initialLang = settings.sourceLang
 
             router.beginSession(folder: URL(fileURLWithPath: started.audioFolder))
             let stream = OnDeviceSpeechStream(langCode: initialLang)
@@ -283,7 +293,8 @@ final class AppModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
             stream.start(
                 onResult: { [weak self] seg in
                     Task { @MainActor [weak self] in
-                        await self?.handleRecognizedSegment(seg, speaker: "them", via: "system")
+                        guard let self, self.captureID == started.session.id else { return }
+                        self.handleRecognizedSegment(seg, speaker: "them", via: "system", voice: self.router.voice(for: seg.range) ?? 1)
                     }
                 },
                 onError: { [weak self] errMsg in
@@ -293,47 +304,14 @@ final class AppModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
                 }
             )
 
-            try systemTap.start(
-                onBuffer: { [weak self] pcm in
-                    self?.router.pushSystem(pcm)
-                },
-                onRateChange: { [weak self] in
-                    Task { @MainActor [weak self] in
-                        await self?.restartTapOnRateChange()
-                    }
-                }
-            )
-
-            if roomMicEnabled {
-                let rStream = OnDeviceSpeechStream(langCode: initialLang)
-                roomSpeech = rStream
-                router.onRoomPCM = { [weak rStream] pcm in
-                    rStream?.append(pcm)
-                }
-                rStream.start(
-                    onResult: { [weak self] seg in
-                        Task { @MainActor [weak self] in
-                            await self?.handleRecognizedSegment(seg, speaker: "me", via: "room")
-                        }
-                    },
-                    onError: { [weak self] errMsg in
-                        Task { @MainActor [weak self] in
-                            self?.lastError = errMsg
-                        }
-                    }
-                )
-                let devID = selectedRoomMicID.map { AudioDeviceID($0) }
-                try? roomMic.start(deviceID: devID) { [weak self] pcm in
-                    self?.router.pushRoom(pcm)
-                }
-            }
+            try startTap()
+            if roomMicEnabled { setRoomMicEnabled(true) }
 
             if settings.overlayMode != "off" {
                 overlayVisible = true
                 overlayLastSpeechAt = Date()
             }
             onOverlayUpdated?()
-            startLiveNotesTicker()
         } catch {
             lastError = error.localizedDescription
             systemTap.stop()
@@ -342,42 +320,90 @@ final class AppModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
             roomSpeech?.stop()
             sysSpeech = nil
             roomSpeech = nil
+            captureID = nil
             listening = false
             _ = try? await backend.stopListening(keepEmptyWithAudio: false, generateFinalNotes: false)
         }
     }
 
-    private func restartTapOnRateChange() async {
-        guard listening else { return }
-        systemTap.stop()
-        try? await Task.sleep(nanoseconds: 150_000_000)
-        guard listening else { return }
-        try? systemTap.start(
-            onBuffer: { [weak self] pcm in
-                self?.router.pushSystem(pcm)
-            },
-            onRateChange: { [weak self] in
-                Task { @MainActor [weak self] in
-                    await self?.restartTapOnRateChange()
-                }
+    private func startTap() throws {
+        try systemTap.start(onBuffer: { [router] pcm, pan in router.pushSystem(pcm, pan: pan) },
+                            onRateChange: { [weak self] in
+            Task { @MainActor in self?.scheduleTapRestart() }
+        })
+    }
+
+    private func scheduleTapRestart() {
+        tapRestart?.cancel()
+        tapRestart = Task {
+            for delay in [150, 350, 800, 1600] {
+                try? await Task.sleep(for: .milliseconds(delay))
+                guard !Task.isCancelled, captureID != nil else { return }
+                do { try startTap(); return }
+                catch { if delay == 1600 { lastError = error.localizedDescription } }
             }
-        )
+        }
+    }
+
+    func setRoomMicEnabled(_ enabled: Bool) {
+        roomMic.stop()
+        router.setRoomSink(nil)
+        for seg in roomSpeech?.stop() ?? [] {
+            handleRecognizedSegment(seg, speaker: "me", via: "room", voice: nil)
+        }
+        roomSpeech = nil
+        if let current = latestLocal["me"] { finishLocalDraft(current) }
+        roomMicEnabled = enabled
+        defer { onOverlayUpdated?() }
+        guard enabled, let sid = captureID else { return }
+        let stream = OnDeviceSpeechStream(langCode: settings.sourceLang)
+        roomSpeech = stream
+        roomStartOffset = liveSession.map { max(0, Date().timeIntervalSince($0.startedAt)) } ?? 0
+        stream.start(onResult: { [weak self, weak stream] seg in
+            Task { @MainActor in
+                guard let self, let stream, self.captureID == sid, self.roomSpeech === stream else { return }
+                self.handleRecognizedSegment(seg, speaker: "me", via: "room", voice: nil)
+            }
+        }, onError: { [weak self] message in Task { @MainActor in self?.lastError = message } })
+        router.setRoomSink { [weak stream] in stream?.append($0) }
+        do {
+            try roomMic.start(deviceID: selectedRoomMicID) { [router] in router.pushRoom($0) }
+        } catch {
+            setRoomMicEnabled(false)
+            lastError = error.localizedDescription
+        }
+    }
+
+    func setRoomMicDevice(_ id: UInt32) {
+        guard selectedRoomMicID != id else { return }
+        selectedRoomMicID = id
+        if roomMicEnabled && captureID != nil { setRoomMicEnabled(true) }
     }
 
     func stopListening() async {
-        guard listening else { return }
+        guard listening, !changingCapture else { return }
+        changingCapture = true
+        defer { changingCapture = false }
         listening = false
-        notesTicker?.cancel()
-        notesTicker = nil
 
         systemTap.stop()
         roomMic.stop()
-        sysSpeech?.stop()
-        roomSpeech?.stop()
+        for seg in sysSpeech?.stop() ?? [] {
+            handleRecognizedSegment(seg, speaker: "them", via: "system", voice: router.voice(for: seg.range) ?? 1)
+        }
+        for seg in roomSpeech?.stop() ?? [] {
+            handleRecognizedSegment(seg, speaker: "me", via: "room", voice: nil)
+        }
         sysSpeech = nil
         roomSpeech = nil
         audioLevel = 0
 
+        tapRestart?.cancel()
+        router.setRoomSink(nil)
+        for piece in Array(latestLocal.values) { finishLocalDraft(piece) }
+        captureID = nil
+        await pieceSender?.drain()
+        pieceSender = nil
         let activeId = liveSession?.id
         let hadAudio = await router.finishSession()
         if let activeId, hadAudio {
@@ -402,80 +428,33 @@ final class AppModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
     }
 
-    private func handleRecognizedSegment(_ seg: RecognizedSegment, speaker: String, via: String) async {
-        var effectiveLang = seg.lang
-        if seg.isFinal, seg.text.count >= 12, settings.sourceLang == "auto", via == "system" {
-            let detected = langDetector.detectLanguageCode(for: seg.text, fallback: currentActiveLang)
-            if detected != currentActiveLang, Date().timeIntervalSince(lastAutoSwitchAt) > 6.0 {
-                lastAutoSwitchAt = Date()
-                currentActiveLang = detected
-                effectiveLang = detected
-                let replay = router.recentSystemSamples()
-                sysSpeech?.switchLanguage(to: detected, replaySamples: replay)
-                roomSpeech?.switchLanguage(to: detected, replaySamples: [])
-            }
+    private var latestLocal: [String: DraftSubtitle] = [:]
+
+    private func handleRecognizedSegment(_ seg: RecognizedSegment, speaker: String, via: String, voice: Int?) {
+        guard captureID != nil else { return }
+        let prev = latestLocal[speaker]
+        let utterance = prev?.utteranceId ?? UUID().uuidString
+        let dst = draft.flatMap { current in
+            current.utteranceId == utterance && current.voice == voice && current.srcLang == seg.lang && seg.text.hasPrefix(current.src) ? current.dst : nil
         }
+        let piece = DraftSubtitle(utteranceId: utterance, speaker: speaker, src: seg.text, dst: dst,
+                                  srcLang: seg.lang, dstLang: settings.targetLang,
+                                  t: prev?.t ?? (seg.range.lowerBound + (speaker == "me" ? roomStartOffset : 0)),
+                                  voice: voice, via: via)
         markSpeechActivity()
-
-        if !seg.isFinal {
-            lastLocalDraftAt = Date()
-            let prevDst = (draft?.speaker == speaker) ? draft?.dst : nil
-            draft = DraftSubtitle(
-                speaker: speaker,
-                src: seg.text,
-                dst: prevDst,
-                srcLang: effectiveLang,
-                dstLang: settings.targetLang,
-                t: liveSession.map { max(0, Date().timeIntervalSince($0.startedAt)) } ?? 0,
-                voice: nil,
-                via: via
-            )
-            onOverlayUpdated?()
-
-            guard !draftSendInFlight && Date().timeIntervalSince(lastDraftSentAt) >= 0.45 else {
-                return
-            }
-            draftSendInFlight = true
-            lastDraftSentAt = Date()
-            let backend = self.backend
-            let text = seg.text
-            let lang = effectiveLang
-            Task { [weak self] in
-                defer { self?.draftSendInFlight = false }
-                try? await backend.postPiece(
-                    text: text,
-                    speaker: speaker,
-                    isFinal: false,
-                    lang: lang,
-                    via: via,
-                    cut: false
-                )
-            }
-            return
-        }
-
-        if draft?.speaker == speaker {
-            draft = nil
-        }
+        draft = piece
+        latestLocal[speaker] = piece
         onOverlayUpdated?()
-        let prevTask = lastFinalPostTask
-        let backend = self.backend
-        let text = seg.text
-        let lang = effectiveLang
-        let cut = seg.cut
-        let task = Task {
-            _ = await prevTask?.value
-            try? await backend.postPiece(
-                text: text,
-                speaker: speaker,
-                isFinal: true,
-                lang: lang,
-                via: via,
-                cut: cut
-            )
+        if seg.isFinal {
+            finishLocalDraft(piece, cut: seg.cut)
+        } else {
+            pieceSender?.submit(piece, final: false)
         }
-        lastFinalPostTask = task
-        await task.value
+    }
+
+    private func finishLocalDraft(_ piece: DraftSubtitle, cut: Bool = false) {
+        guard latestLocal.removeValue(forKey: piece.speaker) != nil else { return }
+        pieceSender?.submit(piece, final: true, cut: cut)
     }
 
     private func markSpeechActivity() {
@@ -494,27 +473,13 @@ final class AppModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
     }
 
-    private func startLiveNotesTicker() {
-        notesTicker?.cancel()
-        notesTicker = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 45_000_000_000)
-                guard let self, self.listening, let s = self.liveSession else { continue }
-                let covered = s.notes?.covered ?? 0
-                if s.lines.count >= 6 && s.lines.count - covered >= 4 && !self.notesLoading {
-                    await self.generateNotes(sessionId: s.id, fresh: false, isFinal: false)
-                }
-            }
-        }
-    }
-
     // MARK: - Sessions, Notes, Fixes, Settings & Loom
 
     func selectSession(_ id: String) async {
         selectedSessionId = id
         do {
             let s = try await backend.getSession(id: id)
-            selectedSession = s
+            if selectedSessionId == id { selectedSession = s }
         } catch {
             lastError = error.localizedDescription
         }
@@ -524,13 +489,6 @@ final class AppModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
         if let s = try? await backend.renameSession(id: id, title: title) {
             if selectedSession?.id == id { selectedSession = s }
             await refreshState()
-        }
-    }
-
-    func setVoiceName(id: String, voice: Int, name: String) async {
-        if let s = try? await backend.setVoiceName(id: id, voice: voice, name: name) {
-            if selectedSession?.id == id { selectedSession = s }
-            if liveSession?.id == id { liveSession = s }
         }
     }
 

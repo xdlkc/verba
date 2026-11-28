@@ -10,10 +10,11 @@ English | [简体中文](./README.zh-CN.md)
 
 ## Core Features
 
-1. **Real-Time Bilingual Subtitle Overlay**:
-   - Displays streaming interim translations while listening and finalizes each utterance on completion.
-   - Click-through by default, fades to 15% opacity on cursor hover, and enters drag-and-resize edit mode after hovering still for 0.6s.
-   - Protected from screen sharing capture (`sharingType = .none`); toggle visibility globally with `⌃⌥S`.
+1. **Live captions and speaker identity**
+   - In Auto mode, local Mandarin and English recognizers hear the opening speech together. Verba compares their transcripts and keeps the stronger candidate. An eight-second pause or a low-plausibility transcript reopens the comparison. Choose a source language explicitly for other languages.
+   - Pitch, gain-normalized spectral bands and stereo balance distinguish up to eight remote voices within a session. The optional room microphone labels your own speech and gates playback echo. Switch the microphone or output device while listening.
+   - The floating bar pairs each speaker-tagged source with its own translation and reserves two left-aligned lines for each. Drag or resize it directly. Enable click-through from its toolbar and press `⌃⌥S` to unlock. The same shortcut shows or hides the unlocked bar. Use `⌃⌥L` to toggle click-through directly.
+   - Only text goes to the local Loom gateway. Configure it with a loopback address or `localhost`. Loom receives up to four preceding speaker-labelled source/translation pairs for final subtitles and two for drafts. The topic, summary, glossary and custom vocabulary guide terminology and pronouns even with automatic corrections disabled.
 2. **Structured Meeting Notes & Fishbone Diagrams**:
    - Generates meeting titles, executive summaries, timestamped topic timelines, cause-and-effect / trade-off fishbone diagrams, conclusions, owner-tagged clickable action items, and a bilingual terminology glossary.
    - Anti-capture floating notes window (`sharingType = .none` by default) adapts cleanly across narrow, card, and two-column layouts.
@@ -21,9 +22,9 @@ English | [简体中文](./README.zh-CN.md)
 3. **Meeting Archive, Phonetic Search & Audio Sync**:
    - Searches past transcripts and notes with Mandarin pinyin homophone matching (flagged with `[音近]`).
    - Built-in audio playback (`system.m4a`) with speed cycling (`1.0x`, `1.25x`, `1.5x`, `2.0x`); click any timestamp or search hit to jump directly to that moment in the recording.
-   - Supports per-line correction with optional whole-session batch replacement and speaker renaming.
+   - Click any speaker badge to reassign that line or name a voice throughout the session, including in older transcripts. Notes can fill an unnamed voice from an unambiguous introduction or direct address. Scrolling back pauses live following. Use the return-to-latest button to resume.
 4. **Local Media Import & Obsidian Vault Sync**:
-   - Imports `.m4a`, `.mp3`, `.wav`, `.mp4`, `.mov`, and other AVFoundation audio/video files for on-device transcription, Loom translation, and note generation.
+   - Imports `.m4a`, `.mp3`, `.wav`, `.mp4`, `.mov`, and other AVFoundation audio/video files for on-device transcription, Loom translation, and note generation. Import scans for pauses, uses a low-energy cut for uninterrupted speech, and keeps the original media timestamp and acoustic speaker ID for each segment.
    - Automatically discovers local Obsidian Vaults and exports Markdown with YAML frontmatter or bilingual `.srt` subtitles to your selected folder.
 
 ## Architecture
@@ -47,12 +48,14 @@ verba/
 ├── macos/
 │   ├── Package.swift           # SwiftPM native macOS app (macOS 14.4+)
 │   ├── Resources/Info.plist    # Bundle metadata & audio/speech usage descriptions
-│   └── Sources/
-│       ├── Verba/              # CoreAudio Tap, on-device ASR, importer, AppKit/SwiftUI UI
-│       └── VerbaIcon/          # Programmatic AppIcon generator
+│   ├── Sources/
+│   │   ├── Verba/              # CoreAudio Tap, diarizer, ASR, importer, AppKit/SwiftUI UI
+│   │   └── VerbaIcon/          # Programmatic AppIcon generator
+│   └── Tests/VerbaTests/       # On-device diarization, VAD, echo gate & ASR pipeline tests
 └── scripts/
     ├── build.sh                # Builds Rust + Swift and bundles signed build/Verba.app
-    └── test.sh                 # Runs Rust tests, Clippy (-D warnings), and Swift build check
+    ├── swiftpm.sh              # Standalone CLT / Xcode SwiftPM toolchain helper
+    └── test.sh                 # Runs Rust and Swift tests, Clippy (-D warnings), and Swift build
 ```
 
 ## Requirements
@@ -64,7 +67,7 @@ verba/
 ## Build & Run
 
 ```bash
-# Run unit/integration tests, Clippy, and Swift build verification
+# Run Rust and Swift tests, Clippy, and Swift build verification
 ./scripts/test.sh
 
 # Build release verba-engine + Swift app into build/Verba.app (pass --dev for debug Swift build)

@@ -104,20 +104,42 @@ pub fn ends_in_latin(text: &str) -> bool {
     latin >= 15
 }
 
+fn protected_period(head: &str) -> bool {
+    let token = head
+        .trim_end_matches('.')
+        .rsplit(|c: char| !c.is_ascii_alphabetic() && c != '.')
+        .next()
+        .unwrap_or("");
+    const ABBREVIATIONS: &[&str] = &[
+        "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "vs", "etc", "e.g", "i.e", "fig", "no", "st",
+        "inc", "ltd", "co", "jan", "feb", "mar", "apr", "aug", "sep", "sept", "oct", "nov", "dec",
+    ];
+    token.split('.').all(|part| part.len() == 1)
+        || ABBREVIATIONS
+            .iter()
+            .any(|abbr| token.eq_ignore_ascii_case(abbr))
+}
+
+pub fn terminal_punctuation(text: &str) -> bool {
+    let t = text
+        .trim_end()
+        .trim_end_matches(['"', '”', '’', '」', '』', ')']);
+    t.ends_with(['。', '！', '？', '!', '?'])
+        || (t.ends_with('.')
+            && !protected_period(t)
+            && !t.ends_with("..")
+            && !t
+                .as_bytes()
+                .iter()
+                .rev()
+                .nth(1)
+                .is_some_and(u8::is_ascii_digit))
+}
+
 pub fn ends_sentence(draft: &str) -> bool {
     let t = draft.trim();
-    let Some(last) = t.chars().last() else {
+    if !terminal_punctuation(t) {
         return false;
-    };
-    if !matches!(last, '。' | '！' | '？' | '.' | '!' | '?') || t.ends_with("..") {
-        return false;
-    }
-    if last == '.' {
-        let mut iter = t.chars().rev();
-        iter.next();
-        if iter.next().is_some_and(|c| c.is_ascii_digit()) {
-            return false;
-        }
     }
     if is_cjk(t) {
         t.chars().filter(|c| c.is_alphabetic()).count() >= 12
@@ -127,8 +149,7 @@ pub fn ends_sentence(draft: &str) -> bool {
 }
 
 pub fn split_at_sentence_end(text: &str) -> Option<(String, String)> {
-    let mut indices: Vec<(usize, char)> = text.char_indices().collect();
-    while let Some((byte_idx, ch)) = indices.pop() {
+    for (byte_idx, ch) in text.char_indices() {
         if !matches!(ch, '。' | '！' | '？' | '.' | '!' | '?') {
             continue;
         }
@@ -189,8 +210,10 @@ pub fn boundaries(text: &str, code: &str) -> Vec<(usize, Boundary)> {
             c == ','
         }
     };
-    for (i, &ch) in chars.iter().enumerate() {
-        if matches!(ch, '。' | '！' | '？' | '!' | '?') || (ch == '.' && i + 1 < chars.len()) {
+    for (i, (offset, ch)) in text.char_indices().enumerate() {
+        if matches!(ch, '。' | '！' | '？' | '!' | '?')
+            || (ch == '.' && terminal_punctuation(&text[..offset + 1]))
+        {
             add(i + 1, Boundary::Sentence);
         }
         if is_comma(ch) {
@@ -302,6 +325,7 @@ pub fn continues(previous: &str, next: &str, gap: f64, cut: bool) -> bool {
     }
     match last {
         '?' | '!' | '？' | '！' => false,
+        '.' if protected_period(previous) => true,
         '.' | '。' => cut && first.is_lowercase(),
         _ => true,
     }
@@ -310,7 +334,7 @@ pub fn continues(previous: &str, next: &str, gap: f64, cut: bool) -> bool {
 pub fn join(previous: &str, next: &str) -> String {
     let cjk = previous.chars().any(is_cjk_char);
     let mut head = previous.to_string();
-    if head.ends_with('.') && !head.ends_with("…") {
+    if head.ends_with('.') && !protected_period(&head) {
         head.pop();
     }
     if head.ends_with('。') {
@@ -352,6 +376,24 @@ mod tests {
             "We are going to be in the office"
         );
         assert_eq!(join("我们今天。", "先讨论这个"), "我们今天先讨论这个");
+    }
+
+    #[test]
+    fn titles_abbreviations_and_initials_stay_with_their_clause() {
+        for token in [
+            "Mr.", "Mrs.", "Ms.", "Dr.", "Prof.", "Sr.", "Jr.", "vs.", "etc.", "e.g.", "i.e.",
+            "Fig.", "No.", "St.", "Inc.", "Ltd.", "Co.", "Jan.", "Feb.", "Mar.", "Apr.", "Aug.",
+            "Sep.", "Oct.", "Nov.", "Dec.", "U.S.", "A.I.", "J.",
+        ] {
+            let head = format!("We will meet with {token}");
+            assert!(!ends_sentence(&head), "{head}");
+            assert_eq!(
+                split_at_sentence_end(&format!("{head} Smith tomorrow")),
+                None
+            );
+        }
+        assert_eq!(join("I spoke to Dr.", "Jones"), "I spoke to Dr. Jones");
+        assert!(terminal_punctuation("Yes."));
     }
 
     #[test]

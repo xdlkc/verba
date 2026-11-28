@@ -9,6 +9,7 @@ let package = Package(
         .executable(name: "VerbaIcon", targets: ["VerbaIcon"]),
     ],
     targets: [
+        .testTarget(name: "VerbaTests", dependencies: ["Verba"], swiftSettings: [.swiftLanguageMode(.v5)]),
         .executableTarget(
             name: "Verba",
             path: "Sources/Verba",

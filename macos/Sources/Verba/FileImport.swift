@@ -1,6 +1,6 @@
 import AVFoundation
 import Foundation
-import Speech
+import Accelerate
 
 struct ImportProgress: Equatable {
     let sessionId: String?
@@ -64,52 +64,13 @@ enum FileImporter {
         // Copy lightweight playable audio copy for synced playback inside Verba session folder if possible
         await copyPlayableAudioIfPossible(asset: asset, toFolder: URL(fileURLWithPath: begin.audioFolder))
 
-        let resolvedLang = sourceLang == "auto" ? "en" : sourceLang
-        if !SpeechPermission.usesSpeechAnalyzer {
-            guard let recognizer = SFSpeechRecognizer(locale: Languages.locale(for: resolvedLang)),
-                  recognizer.isAvailable else {
-                throw FileImportError.recognizerUnavailable(resolvedLang)
-            }
-        }
-
-        // Read audio in 35-second chunks and run on-device recognition per chunk
-        let chunkSecs = 35.0
-        let totalChunks = max(Int(ceil(durationSecs / chunkSecs)), 1)
-
-        for idx in 0..<totalChunks {
-            if Task.isCancelled { break }
-            let startSec = Double(idx) * chunkSecs
-            let endSec = min(durationSecs, startSec + chunkSecs)
-            let range = CMTimeRange(
-                start: CMTime(seconds: startSec, preferredTimescale: 600),
-                duration: CMTime(seconds: max(endSec - startSec, 0.1), preferredTimescale: 600)
-            )
-
-            await onProgress(ImportProgress(
-                sessionId: sessionID,
-                fileName: url.lastPathComponent,
-                fraction: 0.08 + 0.68 * (Double(idx) / Double(totalChunks)),
-                status: "正在本地转写（\(idx + 1)/\(totalChunks)）…",
-                error: nil
-            ))
-
-            let pcmBuffers = try extract16kHzPCM(asset: asset, tracks: tracks, timeRange: range)
-            if !pcmBuffers.isEmpty {
-                let text = try await OnDeviceSpeechStream.transcribeBuffers(pcmBuffers, langCode: resolvedLang)
-                let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !cleaned.isEmpty {
-                    let detector = LanguageDetector()
-                    let detLang = sourceLang == "auto"
-                        ? detector.detectLanguageCode(for: cleaned, fallback: resolvedLang)
-                        : resolvedLang
-                    try await backend.postImportPiece(
-                        sessionId: sessionID,
-                        text: cleaned,
-                        t: startSec,
-                        lang: detLang
-                    )
-                }
-            }
+        do {
+            try await transcribeAudio(asset: asset, tracks: tracks, fileName: url.lastPathComponent, durationSecs: durationSecs,
+                                      sessionID: sessionID, sourceLang: sourceLang, backend: backend, onProgress: onProgress)
+        } catch {
+            // Preserve completed utterances and make a partial import available for review.
+            _ = try? await backend.finishImport(sessionId: sessionID, generateNotes: false, translateAll: false)
+            throw error
         }
 
         await onProgress(ImportProgress(
@@ -137,6 +98,88 @@ enum FileImporter {
         return finished.session
     }
 
+    private static func transcribeAudio(asset: AVAsset, tracks: [AVAssetTrack], fileName: String, durationSecs: Double,
+                                        sessionID: String, sourceLang: String, backend: BackendClient,
+                                        onProgress: @escaping @MainActor (ImportProgress) -> Void) async throws {
+        let (reader, output) = try pcmReader(asset: asset, tracks: tracks)
+        defer { reader.cancelReading() }
+        var segmenter = PauseSegmenter()
+        let diarizer = SpeakerDiarizer()
+        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
+        var resolvedLang: String? = sourceLang == "auto" ? nil : sourceLang
+
+        func transcribe(_ segment: MediaSegment) async throws {
+            let start = Double(segment.startFrame) / 16_000
+            await onProgress(ImportProgress(sessionId: sessionID, fileName: fileName,
+                fraction: 0.08 + 0.68 * min(1, start / durationSecs), status: "正在本地转写…", error: nil))
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(segment.samples.count)),
+                  let ch = buffer.floatChannelData?[0] else { throw FileImportError.unreadableAsset }
+            buffer.frameLength = buffer.frameCapacity
+            diarizer.beginSegment(at: start)
+            segment.samples.withUnsafeBufferPointer { samples in
+                ch.update(from: samples.baseAddress!, count: samples.count)
+                for (index, pan) in segment.pan.enumerated() {
+                    let lo = index * PauseSegmenter.frameLength
+                    let hi = min(lo + PauseSegmenter.frameLength, samples.count)
+                    if lo < hi { diarizer.consume(UnsafeBufferPointer(rebasing: samples[lo..<hi]), pan: pan) }
+                }
+            }
+            let voice = diarizer.finishSegment(from: start) ?? 1
+            let lang: String
+            let text: String
+            if let resolvedLang {
+                lang = resolvedLang
+                text = try await OnDeviceSpeechStream.transcribeBuffers([buffer], langCode: lang)
+            } else {
+                var best: (lang: String, text: String, score: Double)?
+                var lastError: Error?
+                for code in LanguageProbe.candidates {
+                    do {
+                        let trial = try await OnDeviceSpeechStream.transcribeBuffers([buffer], langCode: code)
+                        let score = LanguageProbe.score(trial, language: code)
+                        if best == nil || score > best!.score { best = (code, trial, score) }
+                    } catch { lastError = error }
+                }
+                guard let best else { throw lastError ?? FileImportError.unreadableAsset }
+                (lang, text) = (best.lang, best.text)
+                if best.score >= 1.6 { resolvedLang = lang }
+            }
+            if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                try await backend.postImportPiece(sessionId: sessionID, text: text, t: start, lang: lang, voice: voice)
+            }
+        }
+
+        while let sample = output.copyNextSampleBuffer() {
+            try Task.checkCancellation()
+            guard let block = CMSampleBufferGetDataBuffer(sample) else { throw FileImportError.unreadableAsset }
+            let bytes = CMBlockBufferGetDataLength(block)
+            var samples = [Float](repeating: 0, count: bytes / MemoryLayout<Float>.size)
+            guard bytes > 0, bytes % MemoryLayout<Float>.size == 0 else { continue }
+            let status = samples.withUnsafeMutableBytes {
+                CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: bytes, destination: $0.baseAddress!)
+            }
+            guard status == noErr else { throw FileImportError.unreadableAsset }
+            let pts = sample.presentationTimeStamp.seconds
+            guard pts.isFinite, abs(pts) < Double(Int.max / 16_000) else { throw FileImportError.unreadableAsset }
+            guard samples.count == sample.numSamples * 2, sample.numSamples > 0 else { throw FileImportError.unreadableAsset }
+            var mono = [Float](repeating: 0, count: sample.numSamples)
+            var left: Float = 0, right: Float = 0
+            samples.withUnsafeBufferPointer { stereo in
+                let l = stereo.baseAddress!, r = l + 1
+                let frames = vDSP_Length(mono.count)
+                vDSP_rmsqv(l, 2, &left, frames)
+                vDSP_rmsqv(r, 2, &right, frames)
+                for i in mono.indices { mono[i] = (l[2 * i] + r[2 * i]) * 0.5 }
+            }
+            let pan = (left - right) / (left + right + 1e-6)
+            for segment in segmenter.append(mono, at: Int((pts * 16_000).rounded()), pan: pan) {
+                try await transcribe(segment)
+            }
+        }
+        guard reader.status == .completed else { throw reader.error ?? FileImportError.unreadableAsset }
+        if let tail = segmenter.finish() { try await transcribe(tail) }
+    }
+
     private static func copyPlayableAudioIfPossible(asset: AVURLAsset, toFolder folder: URL) async {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let dst = folder.appendingPathComponent("system.m4a")
@@ -149,18 +192,12 @@ enum FileImporter {
         await exporter.export()
     }
 
-    private static func extract16kHzPCM(
-        asset: AVAsset,
-        tracks: [AVAssetTrack],
-        timeRange: CMTimeRange
-    ) throws -> [AVAudioPCMBuffer] {
+    private static func pcmReader(asset: AVAsset, tracks: [AVAssetTrack]) throws -> (AVAssetReader, AVAssetReaderAudioMixOutput) {
         let reader = try AVAssetReader(asset: asset)
-        reader.timeRange = timeRange
-
         let settings: [String: Any] = [
             AVFormatIDKey: kAudioFormatLinearPCM,
             AVSampleRateKey: 16_000,
-            AVNumberOfChannelsKey: 1,
+            AVNumberOfChannelsKey: 2,
             AVLinearPCMBitDepthKey: 32,
             AVLinearPCMIsFloatKey: true,
             AVLinearPCMIsNonInterleaved: false,
@@ -172,25 +209,96 @@ enum FileImporter {
         reader.add(output)
         guard reader.startReading() else { throw FileImportError.unreadableAsset }
 
-        let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
-        var result: [AVAudioPCMBuffer] = []
+        return (reader, output)
+    }
+}
 
-        while reader.status == .reading, let sample = output.copyNextSampleBuffer() {
-            guard let block = CMSampleBufferGetDataBuffer(sample) else { continue }
-            var totalLen = 0
-            var dataPtr: UnsafeMutablePointer<Int8>?
-            CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen, dataPointerOut: &dataPtr)
-            let frameCount = totalLen / MemoryLayout<Float>.size
-            guard frameCount > 0, let ptr = dataPtr,
-                  let pcm = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(frameCount)) else { continue }
-            pcm.frameLength = AVAudioFrameCount(frameCount)
-            if let ch = pcm.floatChannelData?[0] {
-                ptr.withMemoryRebound(to: Float.self, capacity: frameCount) { fPtr in
-                    ch.initialize(from: fPtr, count: frameCount)
+struct MediaSegment {
+    let startFrame: Int
+    let samples: [Float]
+    let pan: [Float]
+}
+
+/// Streaming 20 ms energy scan. Only the unfinished utterance and one partial frame are retained.
+struct PauseSegmenter {
+    static let frameLength = 320
+    private let hop = Self.frameLength
+    private var balance: [Float] = []
+    private var remainderPan: Float = 0
+    private var audio: [Float] = []
+    private var remainder: [Float] = []
+    private var cursor = 0
+    private var nextInput: Int?
+    private var start = 0
+    private var quiet = 0
+    private var floor: Float = 0.001
+    private var valley = 0
+    private var valleyLevel = Float.infinity
+
+    mutating func append(_ samples: [Float], at position: Int, pan: Float = 0) -> [MediaSegment] {
+        var complete: [MediaSegment] = []
+        if let nextInput, abs(nextInput - position) > hop {
+            if let tail = finish() { complete.append(tail) }
+            cursor = position
+        } else if nextInput == nil { cursor = position }
+        nextInput = position + samples.count
+        let carried = remainder.count
+        remainder.append(contentsOf: samples)
+        var pos = 0
+        while pos + hop <= remainder.count {
+            let frame = remainder[pos..<(pos + hop)]
+            var level: Float = 0
+            frame.withUnsafeBufferPointer { vDSP_rmsqv($0.baseAddress!, 1, &level, vDSP_Length(hop)) }
+            let silent = level < max(0.003, floor * 2.5)
+            if silent { floor += (level - floor) * 0.04 }
+            if !audio.isEmpty || !silent {
+                if audio.isEmpty { start = cursor }
+                audio.append(contentsOf: frame)
+                let carriedFraction = pos == 0 ? Float(carried) / Float(hop) : 0
+                balance.append(pan + (remainderPan - pan) * carriedFraction)
+                quiet = silent ? quiet + hop : 0
+                if audio.count >= 20 * 16_000 && level < valleyLevel {
+                    valley = audio.count
+                    valleyLevel = level
                 }
-                result.append(pcm)
+                if quiet >= 5_760 && (audio.count >= 40_000 || quiet >= 9_600) {
+                    complete.append(prefix(audio.count - quiet + hop))
+                    clear()
+                } else if audio.count >= 28 * 16_000 {
+                    let split = valley
+                    complete.append(prefix(split))
+                    let tail = Array(audio.dropFirst(split))
+                    let tailPan = Array(balance.dropFirst(split / hop))
+                    clear()
+                    start += split
+                    audio = tail
+                    balance = tailPan
+                }
             }
+            cursor += hop
+            pos += hop
         }
-        return result
+        remainder.removeFirst(pos)
+        remainderPan = pan
+        return complete
+    }
+
+    mutating func finish() -> MediaSegment? {
+        defer { clear(); remainder.removeAll(keepingCapacity: true) }
+        guard !audio.isEmpty || remainder.contains(where: { abs($0) >= 0.003 }) else { return nil }
+        return MediaSegment(startFrame: audio.isEmpty ? cursor : start, samples: audio + remainder,
+                            pan: balance + (remainder.isEmpty ? [] : [remainderPan]))
+    }
+
+    private func prefix(_ frames: Int) -> MediaSegment {
+        MediaSegment(startFrame: start, samples: Array(audio.prefix(frames)), pan: Array(balance.prefix(frames / hop)))
+    }
+
+    private mutating func clear() {
+        balance.removeAll(keepingCapacity: true)
+        audio.removeAll(keepingCapacity: true)
+        quiet = 0
+        valley = 0
+        valleyLevel = .infinity
     }
 }

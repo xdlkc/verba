@@ -226,6 +226,7 @@ impl LoomClient {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
             .build()
             .expect("reqwest client");
@@ -248,6 +249,24 @@ impl LoomClient {
         Ok(trimmed)
     }
 
+    fn require_local(base: &str) -> Result<(), LoomError> {
+        let parsed =
+            reqwest::Url::parse(base.trim()).map_err(|e| LoomError::Parse(e.to_string()))?;
+        let local = parsed.host_str().is_some_and(|host| {
+            host == "localhost"
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        });
+        if !local || !matches!(parsed.scheme(), "http" | "https") {
+            return Err(LoomError::Unreachable(
+                "Loom must use a local loopback address".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn health_url(loom_url: &str) -> String {
         let base = loom_url.trim().trim_end_matches('/');
         let root = base.strip_suffix("/v1").unwrap_or(base);
@@ -260,7 +279,11 @@ impl LoomClient {
         format!("{base}/{path}")
     }
 
-    pub async fn check_health(&self, loom_url: &str) -> std::result::Result<Option<String>, LoomError> {
+    pub async fn check_health(
+        &self,
+        loom_url: &str,
+    ) -> std::result::Result<Option<String>, LoomError> {
+        Self::require_local(loom_url)?;
         let url = Self::health_url(loom_url);
         let resp = self
             .http
@@ -291,6 +314,7 @@ impl LoomClient {
         loom_url: &str,
         loom_dir: &Path,
     ) -> std::result::Result<Vec<LoomModelInfo>, LoomError> {
+        Self::require_local(loom_url)?;
         let key = Self::discover_key(loom_dir)?;
         let url = Self::endpoint(loom_url, "models");
         let resp = self
@@ -383,6 +407,7 @@ impl LoomClient {
         loom_dir: &Path,
         req: ChatRequest,
     ) -> std::result::Result<ChatResponse, LoomError> {
+        Self::require_local(loom_url)?;
         let key = Self::discover_key(loom_dir)?;
         let _guard = self.gate.acquire(req.priority).await;
         let started = Instant::now();

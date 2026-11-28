@@ -137,6 +137,7 @@ struct NotesPanelView: View {
     @State private var searchQuery = ""
     @State private var showSearch = false
     @State private var searchHits: [SearchHit] = []
+    @State private var following = true
     @State private var highlightedLineId: String?
 
     private var activeSession: SessionDetail? {
@@ -437,6 +438,7 @@ struct NotesPanelView: View {
                     HStack(spacing: 6) {
                         ForEach(searchHits.prefix(6)) { hit in
                             Button {
+                                following = false
                                 highlightedLineId = hit.lineId
                                 tab = "transcript"
                             } label: {
@@ -516,6 +518,7 @@ struct NotesPanelView: View {
                                     model.playOrSeek(sessionId: s.id, at: sec)
                                 }
                                 if let nearest = s.lines.min(by: { abs($0.t - sec) < abs($1.t - sec) }) {
+                                    following = false
                                     highlightedLineId = nearest.id
                                     tab = "transcript"
                                 }
@@ -557,12 +560,14 @@ struct NotesPanelView: View {
                         ForEach(s.lines) { line in
                             VStack(alignment: .leading, spacing: 3) {
                                 HStack(spacing: 6) {
-                                    Text(AppModel.formatClock(line.t))
+                                    Button(AppModel.formatClock(line.t)) {
+                                        following = false
+                                        highlightedLineId = line.id
+                                        model.playOrSeek(sessionId: s.id, at: line.t)
+                                    }.buttonStyle(.plain)
                                         .font(.caption2.monospacedDigit())
                                         .foregroundStyle(Color(hex: 0x6B7080))
-                                    Text(s.speakerLabel(for: line))
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(line.speaker == "me" ? Color(hex: 0xE8552B) : Color(hex: 0x5A5F6B))
+                                    SpeakerBadge(label: s.speakerLabel(for: line), speaker: line.speaker, voice: line.voice)
                                 }
                                 Text(line.shown)
                                     .font(.system(size: 12.5))
@@ -584,7 +589,7 @@ struct NotesPanelView: View {
                             VStack(alignment: .leading, spacing: 3) {
                                 HStack(spacing: 5) {
                                     Circle().fill(Color(hex: 0xE8552B)).frame(width: 6, height: 6)
-                                    Text(d.speaker == "me" ? "我 · 识别中" : "对方 · 识别中")
+                                    Text(s.speakerLabel(speaker: d.speaker, voice: d.voice, via: d.via) + " · 识别中")
                                         .font(.caption2.weight(.semibold))
                                         .foregroundStyle(Color(hex: 0xE8552B))
                                 }
@@ -606,18 +611,29 @@ struct NotesPanelView: View {
                     }
                 }
                 .padding(10)
+                .background(TranscriptScrollObserver { following = false })
+            }
+            .overlay(alignment: .bottom) {
+                if !following && model.listening && activeSession?.id == model.liveSession?.id {
+                    Button("回到最新字幕 ↓") {
+                        following = true
+                        if let target = model.draft != nil ? "notes-live-draft" : activeSession?.lines.last?.id {
+                            proxy.scrollTo(target, anchor: .bottom)
+                        }
+                    }.buttonStyle(.borderedProminent).padding(6)
+                }
             }
             .onChange(of: activeSession?.lines.count) { _, _ in
-                if model.listening, let last = activeSession?.lines.last?.id {
+                if following && model.listening && activeSession?.id == model.liveSession?.id, let last = activeSession?.lines.last?.id {
                     proxy.scrollTo(model.draft != nil ? "notes-live-draft" : last, anchor: .bottom)
                 }
             }
             .onChange(of: model.draft?.src) { _, _ in
-                if model.listening && model.draft != nil {
+                if following && model.listening && activeSession?.id == model.liveSession?.id && model.draft != nil {
                     proxy.scrollTo("notes-live-draft", anchor: .bottom)
                 }
             }
-            .onChange(of: highlightedLineId) { _, target in
+            .onChange(of: highlightedLineId, initial: true) { _, target in
                 if let target {
                     withAnimation { proxy.scrollTo(target, anchor: .center) }
                 }

@@ -1,3 +1,4 @@
+import Accelerate
 import AppKit
 import AVFoundation
 import AudioToolbox
@@ -215,8 +216,7 @@ final class SystemAudioTap {
     private var audioUnit: AudioComponentInstance?
     private var renderFormat: AVAudioFormat?
     private var monoFormat: AVAudioFormat?
-    private var onBuffer: ((AVAudioPCMBuffer) -> Void)?
-    private var onRateChange: (() -> Void)?
+    private var onBuffer: ((AVAudioPCMBuffer, Float) -> Void)?
     private var rateListenerBlock: AudioObjectPropertyListenerBlock?
     private var listenedDeviceID: AudioDeviceID = kAudioObjectUnknown
 
@@ -233,7 +233,7 @@ final class SystemAudioTap {
     }
 
     func start(
-        onBuffer: @escaping (AVAudioPCMBuffer) -> Void,
+        onBuffer: @escaping (AVAudioPCMBuffer, Float) -> Void,
         onRateChange: @escaping () -> Void
     ) throws {
         stop()
@@ -243,7 +243,6 @@ final class SystemAudioTap {
         }
 
         self.onBuffer = onBuffer
-        self.onRateChange = onRateChange
 
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let excluded: [AudioObjectID] = AudioDevices.processObjectID(pid: ownPID).map { [$0] } ?? []
@@ -379,21 +378,26 @@ final class SystemAudioTap {
         try checkAU(AudioUnitInitialize(unit))
         try checkAU(AudioOutputUnitStart(unit))
 
-        installRateListener(deviceID: outID)
+        installRateListener(deviceID: outID, onChange: onRateChange)
     }
 
-    private func installRateListener(deviceID: AudioDeviceID) {
+    private static var outputAddress: AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                                   mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    }
+
+    private func installRateListener(deviceID: AudioDeviceID, onChange: @escaping () -> Void) {
         listenedDeviceID = deviceID
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyNominalSampleRate,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.onRateChange?()
-        }
+        let block: AudioObjectPropertyListenerBlock = { _, _ in onChange() }
+        var output = Self.outputAddress
+        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &output, DispatchQueue.main, block)
         rateListenerBlock = block
-        AudioObjectAddPropertyListenerBlock(deviceID, &addr, DispatchQueue.global(), block)
+        AudioObjectAddPropertyListenerBlock(deviceID, &addr, DispatchQueue.main, block)
     }
 
     private func checkAU(_ status: OSStatus) throws {
@@ -410,7 +414,9 @@ final class SystemAudioTap {
                 mScope: kAudioObjectPropertyScopeGlobal,
                 mElement: kAudioObjectPropertyElementMain
             )
-            AudioObjectRemovePropertyListenerBlock(listenedDeviceID, &addr, DispatchQueue.global(), block)
+            var output = Self.outputAddress
+            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &output, DispatchQueue.main, block)
+            AudioObjectRemovePropertyListenerBlock(listenedDeviceID, &addr, DispatchQueue.main, block)
         }
         rateListenerBlock = nil
         listenedDeviceID = kAudioObjectUnknown
@@ -432,7 +438,6 @@ final class SystemAudioTap {
         renderFormat = nil
         monoFormat = nil
         onBuffer = nil
-        onRateChange = nil
     }
 
     deinit {
@@ -453,16 +458,21 @@ final class SystemAudioTap {
            let dst = mono.floatChannelData {
             mono.frameLength = inNumberFrames
             let n = Int(inNumberFrames)
+            var pan: Float = 0
             if pcm.format.channelCount >= 2 {
+                var left: Float = 0, right: Float = 0
+                vDSP_rmsqv(src[0], 1, &left, vDSP_Length(n))
+                vDSP_rmsqv(src[1], 1, &right, vDSP_Length(n))
+                pan = (left - right) / (left + right + 1e-6)
                 for i in 0..<n {
                     dst[0][i] = (src[0][i] + src[1][i]) * 0.5
                 }
             } else {
                 memcpy(dst[0], src[0], n * MemoryLayout<Float>.size)
             }
-            me.onBuffer?(mono)
+            me.onBuffer?(mono, pan)
         } else {
-            me.onBuffer?(pcm)
+            me.onBuffer?(pcm, 0)
         }
         return status
     }
@@ -479,7 +489,7 @@ final class RoomMic {
         let input = eng.inputNode
         if let devID = deviceID, let unit = input.audioUnit {
             var id = devID
-            AudioUnitSetProperty(
+            let status = AudioUnitSetProperty(
                 unit,
                 kAudioOutputUnitProperty_CurrentDevice,
                 kAudioUnitScope_Global,
@@ -487,10 +497,11 @@ final class RoomMic {
                 &id,
                 UInt32(MemoryLayout<AudioDeviceID>.size)
             )
+            guard status == noErr else { throw SystemAudioTap.TapError.audioUnitFailed(status) }
         }
         let fmt = input.outputFormat(forBus: 0)
-        guard fmt.channelCount > 0, fmt.sampleRate > 0 else { return }
-        input.installTap(onBus: 0, bufferSize: 4096, format: fmt) { buffer, _ in
+        guard fmt.channelCount > 0, fmt.sampleRate > 0 else { throw SystemAudioTap.TapError.invalidFormat }
+        input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { buffer, _ in
             if buffer.frameLength > 0 {
                 onBuffer(buffer)
             }
@@ -566,7 +577,7 @@ final class AudioFileWriter {
     private var sysFile: AVAudioFile?
     private var roomFile: AVAudioFile?
     private let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
-    private var framesWritten: AVAudioFramePosition = 0
+    private var padding: AVAudioPCMBuffer?
 
     init(folder: URL) {
         self.folder = folder
@@ -580,24 +591,35 @@ final class AudioFileWriter {
         if sysFile == nil {
             sysFile = try? AVAudioFile(forWriting: systemCAF, settings: format.settings, commonFormat: .pcmFormatFloat32, interleaved: false)
         }
-        guard let file = sysFile else { return }
-        if targetFrame > framesWritten + 320 {
-            let gap = AVAudioFrameCount(min(targetFrame - framesWritten, 16_000 * 30))
-            if let silence = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: gap) {
-                silence.frameLength = gap
-                try? file.write(from: silence)
-                framesWritten += AVAudioFramePosition(gap)
-            }
-        }
-        try? file.write(from: buffer)
-        framesWritten += AVAudioFramePosition(buffer.frameLength)
+        append(buffer, to: sysFile, at: targetFrame)
     }
 
-    func appendRoom(_ buffer: AVAudioPCMBuffer) {
+    func appendRoom(_ buffer: AVAudioPCMBuffer, elapsedFrames targetFrame: AVAudioFramePosition) {
         if roomFile == nil {
             roomFile = try? AVAudioFile(forWriting: roomCAF, settings: format.settings, commonFormat: .pcmFormatFloat32, interleaved: false)
         }
-        try? roomFile?.write(from: buffer)
+        append(buffer, to: roomFile, at: targetFrame)
+    }
+
+    private func append(_ buffer: AVAudioPCMBuffer, to file: AVAudioFile?, at end: AVAudioFramePosition) {
+        guard let file else { return }
+        // A microphone enabled part-way through a meeting must keep its place in the mix.
+        var gap = end - AVAudioFramePosition(buffer.frameLength) - file.framePosition
+        if gap > 320 {
+            if padding == nil, let silence = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16_000) {
+                silence.frameLength = silence.frameCapacity
+                vDSP_vclr(silence.floatChannelData![0], 1, vDSP_Length(silence.frameLength))
+                padding = silence
+            }
+            if let padding {
+                while gap > 0 {
+                    padding.frameLength = AVAudioFrameCount(min(gap, AVAudioFramePosition(padding.frameCapacity)))
+                    do { try file.write(from: padding) } catch { break }
+                    gap -= AVAudioFramePosition(padding.frameLength)
+                }
+            }
+        }
+        try? file.write(from: buffer)
     }
 
     func finish() async -> Bool {
@@ -671,25 +693,35 @@ final class VoiceActivity {
 }
 
 final class EchoGate {
-    private var lastSystemRMS: Float = 0
-    private var lastSystemAt: Date = .distantPast
+    private var envelope: Float = 0
+    private var updated: Double = 0
+    private var floor: Float = 0.002
+    private var consecutive = 0
+    private var holdUntil: Double = 0
 
-    func noteSystemLevel(_ rms: Float) {
-        if rms > 0.01 {
-            lastSystemRMS = rms
-            lastSystemAt = Date()
-        }
+    private func decay(_ now: Double) {
+        envelope *= Float(exp(-max(0, now - updated) / 0.45))
+        updated = now
     }
 
-    func shouldAcceptRoom(rms: Float) -> Bool {
-        if Date().timeIntervalSince(lastSystemAt) < 0.25 {
-            return rms > max(0.018, lastSystemRMS * 1.35)
+    func noteSystemLevel(_ rms: Float, at now: Double = ProcessInfo.processInfo.systemUptime) {
+        decay(now)
+        envelope = max(envelope, rms)
+    }
+
+    func shouldAcceptRoom(rms: Float, at now: Double = ProcessInfo.processInfo.systemUptime) -> Bool {
+        decay(now)
+        if rms < max(0.008, floor * 1.6) && envelope < 0.008 {
+            floor += 0.04 * (rms - floor)
         }
-        return true
+        let threshold = max(0.005, floor * 2.6, envelope * 1.08)
+        consecutive = rms > threshold ? min(3, consecutive + 1) : 0
+        if consecutive >= 2 || (now < holdUntil && rms > threshold * 0.84) { holdUntil = now + 0.18 }
+        return now < holdUntil
     }
 }
 
-// MARK: - Audio Router & Language Replay Ring Buffer
+// MARK: - Audio Router
 
 final class AudioRouter {
     private let queue = DispatchQueue(label: "com.verba.audiorouter")
@@ -697,38 +729,50 @@ final class AudioRouter {
     private let roomConverter = PCMConverter()
     private let sysVAD = VoiceActivity()
     private let roomVAD = VoiceActivity()
-    private let echoGate = EchoGate()
+    private var echoGate = EchoGate()
     private var writer: AudioFileWriter?
-    private var startDate = Date()
+    private var startedAt = ProcessInfo.processInfo.systemUptime
+    private var lastLevelAt = 0.0
 
-    // Ring buffer of recent 16kHz system samples (~2.5s = 40,000 samples) for language switch replay
-    private var ring = [Float](repeating: 0, count: 40_000)
-    private var ringWrite = 0
-    private var ringFilled = 0
+    private var diarizer = SpeakerDiarizer()
+
+    func voice(for range: Range<Double>) -> Int? {
+        queue.sync { () -> Int? in diarizer.voice(from: range.lowerBound, through: range.upperBound) }
+    }
 
     var onSystemPCM: ((AVAudioPCMBuffer) -> Void)?
-    var onRoomPCM: ((AVAudioPCMBuffer) -> Void)?
+    private var onRoomPCM: ((AVAudioPCMBuffer) -> Void)?
     var onLevel: ((Float) -> Void)?
 
+    func setRoomSink(_ sink: ((AVAudioPCMBuffer) -> Void)?) {
+        queue.sync { () -> Void in onRoomPCM = sink }
+    }
+
     func beginSession(folder: URL) {
-        queue.sync {
-            startDate = Date()
+        queue.sync { () -> Void in
+            startedAt = ProcessInfo.processInfo.systemUptime
+            lastLevelAt = 0
             writer = AudioFileWriter(folder: folder)
-            ring = [Float](repeating: 0, count: 40_000)
-            ringWrite = 0
-            ringFilled = 0
+            diarizer = SpeakerDiarizer()
+            echoGate = EchoGate()
         }
     }
 
-    func pushSystem(_ raw: AVAudioPCMBuffer) {
+    func pushSystem(_ raw: AVAudioPCMBuffer, pan: Float) {
         queue.async { [weak self] in
             guard let self, let pcm = self.sysConverter.convert(raw) else { return }
             let lvl = self.sysVAD.rms(pcm)
             self.echoGate.noteSystemLevel(lvl)
-            self.onLevel?(lvl)
-            let elapsed = AVAudioFramePosition(max(0, Date().timeIntervalSince(self.startDate)) * 16_000.0)
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - self.lastLevelAt >= 0.08 {
+                self.lastLevelAt = now
+                self.onLevel?(lvl)
+            }
+            let elapsed = AVAudioFramePosition(max(0, now - self.startedAt) * 16_000)
             self.writer?.appendSystem(pcm, elapsedFrames: elapsed)
-            self.recordRing(pcm)
+            if let ch = pcm.floatChannelData?[0] {
+                self.diarizer.consume(UnsafeBufferPointer(start: ch, count: Int(pcm.frameLength)), pan: pan)
+            }
             self.onSystemPCM?(pcm)
         }
     }
@@ -737,21 +781,12 @@ final class AudioRouter {
         queue.async { [weak self] in
             guard let self, let pcm = self.roomConverter.convert(raw) else { return }
             let lvl = self.roomVAD.rms(pcm)
-            guard self.echoGate.shouldAcceptRoom(rms: lvl) else { return }
-            self.writer?.appendRoom(pcm)
-            self.onRoomPCM?(pcm)
-        }
-    }
-
-    func recentSystemSamples() -> [Float] {
-        // Explicit closure return type avoids Swift 6.4 tuple/inference crash in DispatchQueue.sync
-        queue.sync { () -> [Float] in
-            guard ringFilled > 0 else { return [] }
-            let cap = ring.count
-            if ringFilled < cap {
-                return Array(ring[0..<ringFilled])
+            if !self.echoGate.shouldAcceptRoom(rms: lvl), let ch = pcm.floatChannelData?[0] {
+                vDSP_vclr(ch, 1, vDSP_Length(pcm.frameLength))
             }
-            return Array(ring[ringWrite..<cap]) + Array(ring[0..<ringWrite])
+            let elapsed = AVAudioFramePosition(max(0, ProcessInfo.processInfo.systemUptime - self.startedAt) * 16_000)
+            self.writer?.appendRoom(pcm, elapsedFrames: elapsed)
+            self.onRoomPCM?(pcm)
         }
     }
 
@@ -765,14 +800,4 @@ final class AudioRouter {
         return await w.finish()
     }
 
-    private func recordRing(_ buffer: AVAudioPCMBuffer) {
-        guard let ch = buffer.floatChannelData?[0] else { return }
-        let n = Int(buffer.frameLength)
-        let cap = ring.count
-        for i in 0..<n {
-            ring[ringWrite] = ch[i]
-            ringWrite = (ringWrite + 1) % cap
-            if ringFilled < cap { ringFilled += 1 }
-        }
-    }
 }

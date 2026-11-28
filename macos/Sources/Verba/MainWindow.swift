@@ -15,8 +15,8 @@ struct MainRecordsView: View {
     @State private var fixEditedText = ""
     @State private var fixApplyAll = true
 
-    @State private var namingVoice: Int?
-    @State private var voiceDraftName = ""
+    @State private var namingLine: String?
+    @State private var following = true
 
     @State private var confirmDeleteId: String?
     @State private var toastMessage: String?
@@ -211,6 +211,7 @@ struct MainRecordsView: View {
                         Button {
                             Task {
                                 await model.selectSession(hit.sessionId)
+                                following = false
                                 highlightedLineId = hit.lineId
                             }
                         } label: {
@@ -291,6 +292,7 @@ struct MainRecordsView: View {
         return Button {
             model.selectedSessionId = s.id
             highlightedLineId = nil
+            following = true
         } label: {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
@@ -380,6 +382,7 @@ struct MainRecordsView: View {
                                                 model.playOrSeek(sessionId: s.id, at: sec)
                                             }
                                             if let line = s.lines.min(by: { abs($0.t - sec) < abs($1.t - sec) }) {
+                                                following = false
                                                 highlightedLineId = line.id
                                             }
                                         }
@@ -653,7 +656,7 @@ struct MainRecordsView: View {
                                 Circle()
                                     .fill(Color(hex: 0xE8552B))
                                     .frame(width: 7, height: 7)
-                                Text(draft.speaker == "me" ? "我 · 识别中" : "对方 · 识别中")
+                                Text(s.speakerLabel(speaker: draft.speaker, voice: draft.voice, via: draft.via) + " · 识别中")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(Color(hex: 0xE8552B))
                                 Spacer()
@@ -682,14 +685,23 @@ struct MainRecordsView: View {
                     }
                 }
                 .padding(16)
+                .background(TranscriptScrollObserver { following = false })
+            }
+            .overlay(alignment: .bottom) {
+                if !following && model.listening && model.liveSession?.id == s.id {
+                    Button("回到最新字幕 ↓") {
+                        following = true
+                        if let target = model.draft != nil ? "live-draft" : s.lines.last?.id { proxy.scrollTo(target, anchor: .bottom) }
+                    }.buttonStyle(.borderedProminent).padding(6)
+                }
             }
             .onChange(of: s.lines.count) { _, _ in
-                if model.listening && model.liveSession?.id == s.id, let lastId = s.lines.last?.id {
+                if following && model.listening && model.liveSession?.id == s.id, let lastId = s.lines.last?.id {
                     withAnimation { proxy.scrollTo(model.draft != nil ? "live-draft" : lastId, anchor: .bottom) }
                 }
             }
             .onChange(of: model.draft?.src) { _, _ in
-                if model.listening && model.liveSession?.id == s.id && model.draft != nil {
+                if following && model.listening && model.liveSession?.id == s.id && model.draft != nil {
                     proxy.scrollTo("live-draft", anchor: .bottom)
                 }
             }
@@ -699,7 +711,7 @@ struct MainRecordsView: View {
                 }
             }
             .onChange(of: model.playbackTime) { _, pt in
-                guard model.playingSessionId == s.id, model.isPlaying else { return }
+                guard following, model.playingSessionId == s.id, model.isPlaying else { return }
                 if let active = s.lines.last(where: { $0.t <= pt + 0.3 }) {
                     highlightedLineId = active.id
                 }
@@ -716,6 +728,7 @@ struct MainRecordsView: View {
             HStack(spacing: 8) {
                 Button {
                     if canPlay { model.playOrSeek(sessionId: s.id, at: line.t) }
+                    following = false
                     highlightedLineId = line.id
                 } label: {
                     Text(AppModel.formatClock(line.t))
@@ -728,48 +741,20 @@ struct MainRecordsView: View {
                 }
                 .buttonStyle(.plain)
 
-                if let v = line.voice {
-                    Button(s.speakerLabel(for: line)) {
-                        namingVoice = v
-                        voiceDraftName = s.voiceNames?[String(v)] ?? ""
+                Button {
+                    following = false
+                    namingLine = line.id
+                } label: {
+                    SpeakerBadge(label: s.speakerLabel(for: line), speaker: line.speaker, voice: line.voice)
+                }
+                .buttonStyle(.plain)
+                .popover(isPresented: Binding(get: { namingLine == line.id }, set: { if !$0 { namingLine = nil } })) {
+                    SpeakerEditor(session: s, line: line) { voice, name in
+                        let updated = try await model.backend.assignSpeaker(id: s.id, lineId: line.id, voice: voice, name: name)
+                        if model.selectedSession?.id == s.id { model.selectedSession = updated }
+                        if model.liveSession?.id == s.id { model.liveSession = updated }
+                        model.onOverlayUpdated?()
                     }
-                    .buttonStyle(.plain)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Color(hex: 0x5A5F6B))
-                    .popover(isPresented: Binding(
-                        get: { namingVoice == v },
-                        set: { if !$0 { namingVoice = nil } }
-                    )) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("设置说话人名称").font(.caption.weight(.semibold))
-                            TextField("输入姓名…", text: $voiceDraftName)
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: 160)
-                                .onSubmit {
-                                    Task {
-                                        await model.setVoiceName(id: s.id, voice: v, name: voiceDraftName)
-                                        namingVoice = nil
-                                    }
-                                }
-                            HStack {
-                                Spacer()
-                                Button("确定") {
-                                    Task {
-                                        await model.setVoiceName(id: s.id, voice: v, name: voiceDraftName)
-                                        namingVoice = nil
-                                    }
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(Color(hex: 0xE8552B))
-                                .controlSize(.small)
-                            }
-                        }
-                        .padding(12)
-                    }
-                } else {
-                    Text(s.speakerLabel(for: line))
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(line.speaker == "me" ? Color(hex: 0xE8552B) : Color(hex: 0x5A5F6B))
                 }
 
                 Spacer()
@@ -777,6 +762,7 @@ struct MainRecordsView: View {
                 Button("改这句…") {
                     fixEditedText = line.shown
                     fixApplyAll = true
+                    following = false
                     fixingLine = line
                 }
                 .buttonStyle(.borderless)

@@ -80,21 +80,19 @@ struct MenuBarPopoverView: View {
             .buttonStyle(.plain)
 
             VStack(alignment: .leading, spacing: 6) {
-                Toggle("同时听现场麦克风（把自己的声音并入记录）", isOn: $model.roomMicEnabled)
+                Toggle("同时听现场麦克风（把自己的声音并入记录）", isOn: Binding(get: { model.roomMicEnabled }, set: model.setRoomMicEnabled))
                     .font(.caption)
-                    .disabled(model.listening)
                     .onAppear { mics = AudioDevices.roomMicChoices() }
                 if model.roomMicEnabled, !mics.isEmpty {
                     Picker("现场麦克风", selection: Binding(
                         get: { model.selectedRoomMicID ?? mics.first?.id ?? 0 },
-                        set: { model.selectedRoomMicID = $0 }
+                        set: { model.setRoomMicDevice($0) }
                     )) {
                         ForEach(mics) { mic in
                             Text(mic.name).tag(mic.id)
                         }
                     }
                     .font(.caption)
-                    .disabled(model.listening)
                 }
             }
             .padding(10)
@@ -212,9 +210,8 @@ final class VerbaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         }
 
         setupMenuBar()
-        hotKey = GlobalHotkey { [weak self] in
-            self?.model.toggleOverlayManually()
-        }
+        hotKey = GlobalHotkey(onTrigger: { [weak self] in self?.model.toggleOverlayManually() },
+                              onLock: { [weak self] in self?.overlayController.toggleLock() })
 
         model.bootstrap()
         if !CommandLine.arguments.contains("--background") {
@@ -246,8 +243,12 @@ final class VerbaAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         popover = pop
     }
 
+    private var iconListening: Bool?
+
     private func updateMenuBarIcon() {
         guard let btn = statusItem?.button else { return }
+        guard iconListening != model.listening else { return }
+        iconListening = model.listening
         let symbolName = model.listening ? "waveform.circle.fill" : "waveform"
         let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Verba")
         img?.isTemplate = !model.listening

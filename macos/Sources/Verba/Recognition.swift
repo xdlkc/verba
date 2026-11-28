@@ -52,6 +52,7 @@ struct RecognizedSegment {
     let isFinal: Bool
     let lang: String
     let cut: Bool
+    let range: Range<Double>
 }
 
 enum SpeechPermission {
@@ -83,70 +84,16 @@ enum SpeechPermission {
 
 // MARK: - Unified On-Device Speech Stream (macOS 26 SpeechAnalyzer + Legacy Fallback)
 
-final class OnDeviceSpeechStream {
-    private var langCode: String
-    private var onResult: ((RecognizedSegment) -> Void)?
-    private var onError: ((String) -> Void)?
+protocol LocaleSpeechStream: AnyObject {
+    var ready: Bool { get }
+    func append(_ buffer: AVAudioPCMBuffer)
+    func stop()
+}
 
-    private var analyzerBackend: AnyObject?
-    private var legacyBackend: LegacySpeechStream?
-
-    init(langCode: String) {
-        self.langCode = langCode == "auto" ? "en" : langCode
-    }
-
-    func start(
-        onResult: @escaping (RecognizedSegment) -> Void,
-        onError: @escaping (String) -> Void = { _ in }
-    ) {
-        self.onResult = onResult
-        self.onError = onError
-
-        if #available(macOS 26, *), SpeechTranscriber.isAvailable {
-            let backend = ModernAnalyzerStream(langCode: langCode, onResult: onResult, onError: onError)
-            analyzerBackend = backend
-            backend.start(replaySamples: nil)
-        } else {
-            let legacy = LegacySpeechStream(langCode: langCode)
-            legacyBackend = legacy
-            legacy.start(onResult: onResult, onError: onError)
-        }
-    }
-
-    func switchLanguage(to newCode: String, replaySamples: [Float]) {
-        let resolved = newCode == "auto" ? "en" : newCode
-        guard resolved != langCode else { return }
-        langCode = resolved
-
-        if #available(macOS 26, *), let backend = analyzerBackend as? ModernAnalyzerStream {
-            backend.switchLanguage(to: resolved, replaySamples: replaySamples)
-        } else {
-            legacyBackend?.switchLanguage(to: resolved, replaySamples: replaySamples)
-        }
-    }
-
-    func append(_ buffer: AVAudioPCMBuffer) {
-        if #available(macOS 26, *), let backend = analyzerBackend as? ModernAnalyzerStream {
-            backend.append(buffer)
-        } else {
-            legacyBackend?.append(buffer)
-        }
-    }
-
-    func stop() {
-        if #available(macOS 26, *), let backend = analyzerBackend as? ModernAnalyzerStream {
-            backend.stop()
-            analyzerBackend = nil
-        }
-        legacyBackend?.stop()
-        legacyBackend = nil
-        onResult = nil
-        onError = nil
-    }
-
+extension OnDeviceSpeechStream {
     /// Offline chunk transcription helper used by FileImporter (supports macOS 26 without Siri/Dictation)
     static func transcribeBuffers(_ buffers: [AVAudioPCMBuffer], langCode: String) async throws -> String {
-        let resolved = langCode == "auto" ? "en" : langCode
+        let resolved = langCode
         if #available(macOS 26, *), SpeechTranscriber.isAvailable {
             return try await transcribeModern(buffers: buffers, langCode: resolved)
         }
@@ -196,15 +143,13 @@ final class OnDeviceSpeechStream {
 
     private static func transcribeLegacy(buffers: [AVAudioPCMBuffer], langCode: String) async throws -> String {
         guard let recognizer = SFSpeechRecognizer(locale: Languages.locale(for: langCode)),
-              recognizer.isAvailable else {
-            return ""
+              recognizer.isAvailable, recognizer.supportsOnDeviceRecognition else {
+            throw FileImportError.recognizerUnavailable(langCode)
         }
         let req = SFSpeechAudioBufferRecognitionRequest()
         req.shouldReportPartialResults = false
         req.addsPunctuation = true
-        if recognizer.supportsOnDeviceRecognition {
-            req.requiresOnDeviceRecognition = true
-        }
+        req.requiresOnDeviceRecognition = true
         for b in buffers { req.append(b) }
         req.endAudio()
 
@@ -254,33 +199,62 @@ private func convertBuffer(
     return out
 }
 
-private func copyPCMBuffer(_ input: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
-    guard input.frameLength > 0,
-          let copy = AVAudioPCMBuffer(pcmFormat: input.format, frameCapacity: input.frameLength) else {
-        return nil
-    }
-    copy.frameLength = input.frameLength
-    let channels = Int(input.format.channelCount)
-    let frames = Int(input.frameLength)
-    if let src = input.floatChannelData, let dst = copy.floatChannelData {
-        for ch in 0..<channels {
-            memcpy(dst[ch], src[ch], frames * MemoryLayout<Float>.size)
+/// Startup can include a model download. Keep a short prefix in RAM and spill
+/// subsequent 16 kHz mono samples to an anonymous local file until the decoder opens.
+final class SpeechPreroll {
+    private var prefix: [AVAudioPCMBuffer] = []
+    private var frames = 0
+    private var spill: UnsafeMutablePointer<FILE>?
+    private var format: AVAudioFormat?
+    private let limit: Int
+
+    init(memoryFrames: Int = 240_000) { limit = memoryFrames }
+
+    func append(_ buffer: AVAudioPCMBuffer) throws {
+        format = buffer.format
+        if frames + Int(buffer.frameLength) <= limit && spill == nil {
+            // AudioRouter owns these converted buffers and never reuses their storage.
+            prefix.append(buffer)
+        } else {
+            if spill == nil { spill = tmpfile() }
+            guard let spill, let ch = buffer.floatChannelData?[0],
+                  fwrite(ch, MemoryLayout<Float>.size, Int(buffer.frameLength), spill) == Int(buffer.frameLength)
+            else { throw CocoaError(.fileWriteUnknown) }
         }
-        return copy
+        frames += Int(buffer.frameLength)
     }
-    if let src = input.int16ChannelData, let dst = copy.int16ChannelData {
-        for ch in 0..<channels {
-            memcpy(dst[ch], src[ch], frames * MemoryLayout<Int16>.size)
+
+    func drain(_ feed: (AVAudioPCMBuffer) -> Void) throws {
+        defer { clear() }
+        for buffer in prefix { feed(buffer) }
+        guard let spill, let format else { return }
+        guard fseek(spill, 0, SEEK_SET) == 0 else { throw CocoaError(.fileReadUnknown) }
+        while true {
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096),
+                  let ch = buffer.floatChannelData?[0] else { throw CocoaError(.fileReadUnknown) }
+            let n = fread(ch, MemoryLayout<Float>.size, 4096, spill)
+            if n == 0 {
+                if ferror(spill) != 0 { throw CocoaError(.fileReadUnknown) }
+                return
+            }
+            buffer.frameLength = AVAudioFrameCount(n)
+            feed(buffer)
         }
-        return copy
     }
-    return nil
+
+    func clear() {
+        prefix.removeAll()
+        frames = 0
+        if let spill { fclose(spill); self.spill = nil }
+    }
+
+    deinit { clear() }
 }
 
 // MARK: - macOS 26 SpeechAnalyzer Implementation
 
 @available(macOS 26, *)
-private final class ModernAnalyzerStream {
+private final class ModernAnalyzerStream: LocaleSpeechStream {
     private let lock = NSLock()
     private var langCode: String
     private var generation = 0
@@ -290,8 +264,8 @@ private final class ModernAnalyzerStream {
     private var converter: AVAudioConverter?
     private var readerTask: Task<Void, Never>?
     private var cutTask: Task<Void, Never>?
-    private var pendingBuffers: [AVAudioPCMBuffer] = []
-    private var pendingFrames: AVAudioFrameCount = 0
+    private let preroll = SpeechPreroll()
+    var ready: Bool { lock.withLock { () -> Bool in input != nil } }
     private var fedSeconds: Double = 0
     private var lastCutThrough: Double = 0
     private var lastResultEnd: Double = 0
@@ -315,66 +289,29 @@ private final class ModernAnalyzerStream {
         self.onError = onError
     }
 
-    func start(replaySamples: [Float]?) {
+    func start() {
         let gen = lock.withLock { () -> Int in
             stopped = false
             generation += 1
             return generation
         }
-        let targetLang = lock.withLock { langCode }
+        let targetLang = lock.withLock { () -> String in langCode }
         Task { [weak self] in
             await self?.openSession(
                 generation: gen,
-                langCode: targetLang,
-                replaySamples: replaySamples,
-                allowDownload: true
-            )
-        }
-    }
-
-    func switchLanguage(to newCode: String, replaySamples: [Float]) {
-        let currentLang = lock.withLock { langCode }
-        guard newCode != currentLang else { return }
-        Task { [weak self] in
-            guard let self else { return }
-            let probe = SpeechTranscriber(
-                locale: Languages.locale(for: newCode),
-                transcriptionOptions: [],
-                reportingOptions: [.volatileResults, .fastResults],
-                attributeOptions: [.audioTimeRange]
-            )
-            let status = await AssetInventory.status(forModules: [probe])
-            guard status == .installed else { return }
-            let shouldSwitch = self.lock.withLock { () -> Int? in
-                guard !self.stopped, newCode != self.langCode else { return nil }
-                self.langCode = newCode
-                self.generation += 1
-                return self.generation
-            }
-            guard let gen = shouldSwitch else { return }
-            await self.teardownCurrent()
-            await self.openSession(
-                generation: gen,
-                langCode: newCode,
-                replaySamples: replaySamples,
-                allowDownload: false
+                langCode: targetLang
             )
         }
     }
 
     func append(_ buffer: AVAudioPCMBuffer) {
-        lock.withLock {
+        lock.withLock { () -> Void in
             guard !stopped else { return }
             guard let fmt = targetFormat, let cont = input else {
-                // Buffer audio received while SpeechAnalyzer is preparing so startup speech is never dropped.
-                let maxFrames = AVAudioFrameCount(max(buffer.format.sampleRate, 16_000) * 15)
-                if let copy = copyPCMBuffer(buffer) {
-                    pendingBuffers.append(copy)
-                    pendingFrames += copy.frameLength
-                    while pendingFrames > maxFrames, let oldest = pendingBuffers.first {
-                        pendingBuffers.removeFirst()
-                        pendingFrames -= min(pendingFrames, oldest.frameLength)
-                    }
+                do { try preroll.append(buffer) }
+                catch {
+                    stopped = true
+                    onError(error.localizedDescription)
                 }
                 return
             }
@@ -386,20 +323,16 @@ private final class ModernAnalyzerStream {
     }
 
     func stop() {
-        lock.withLock {
+        lock.withLock { () -> Void in
             stopped = true
             generation += 1
-            pendingBuffers.removeAll()
-            pendingFrames = 0
+            preroll.clear()
         }
-        Task { [weak self] in
-            await self?.teardownCurrent()
-        }
+        Task { await teardownCurrent() }
     }
 
     private func teardownCurrent() async {
-        let (curAnalyzer, curInput, curReader, curCut) = lock.withLock {
-            () -> (SpeechAnalyzer?, AsyncStream<AnalyzerInput>.Continuation?, Task<Void, Never>?, Task<Void, Never>?) in
+        let (curAnalyzer, curInput, curReader, curCut) = lock.withLock { () -> (SpeechAnalyzer?, AsyncStream<AnalyzerInput>.Continuation?, Task<Void, Never>?, Task<Void, Never>?) in
             let a = analyzer
             let i = input
             let r = readerTask
@@ -410,8 +343,7 @@ private final class ModernAnalyzerStream {
             cutTask = nil
             targetFormat = nil
             converter = nil
-            pendingBuffers.removeAll()
-            pendingFrames = 0
+            preroll.clear()
             lastVolatile = ""
             lastCutDraft = ""
             return (a, i, r, c)
@@ -419,16 +351,14 @@ private final class ModernAnalyzerStream {
         curCut?.cancel()
         curInput?.finish()
         if let curAnalyzer {
-            try? await curAnalyzer.finalizeAndFinishThroughEndOfInput()
+            await curAnalyzer.cancelAndFinishNow()
         }
         _ = await curReader?.value
     }
 
     private func openSession(
         generation gen: Int,
-        langCode: String,
-        replaySamples: [Float]?,
-        allowDownload: Bool
+        langCode: String
     ) async {
         do {
             let locale = Languages.locale(for: langCode)
@@ -440,7 +370,6 @@ private final class ModernAnalyzerStream {
             )
             let assetStatus = await AssetInventory.status(forModules: [transcriber])
             if assetStatus != .installed {
-                guard allowDownload else { return }
                 if let req = try? await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
                     try await req.downloadAndInstall()
                 }
@@ -448,7 +377,7 @@ private final class ModernAnalyzerStream {
             let fmt = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber])
                 ?? AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: false)!
 
-            let stillValid = lock.withLock { !stopped && gen == generation }
+            let stillValid = lock.withLock { () -> Bool in !stopped && gen == generation }
             guard stillValid else { return }
 
             let newAnalyzer = SpeechAnalyzer(modules: [transcriber])
@@ -457,7 +386,7 @@ private final class ModernAnalyzerStream {
             let (stream, cont) = AsyncStream.makeStream(of: AnalyzerInput.self, bufferingPolicy: .unbounded)
             try await newAnalyzer.start(inputSequence: stream)
 
-            let installed = lock.withLock { () -> Bool in
+            let installed = try lock.withLock { () throws -> Bool in
                 guard !stopped && gen == generation else { return false }
                 analyzer = newAnalyzer
                 input = cont
@@ -471,25 +400,7 @@ private final class ModernAnalyzerStream {
                 lastCutAt = .distantPast
                 cutting = false
 
-                if let samples = replaySamples, !samples.isEmpty,
-                   let srcFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false),
-                   let srcBuf = AVAudioPCMBuffer(pcmFormat: srcFmt, frameCapacity: AVAudioFrameCount(samples.count)) {
-                    srcBuf.frameLength = AVAudioFrameCount(samples.count)
-                    if let ch = srcBuf.floatChannelData?[0] {
-                        samples.withUnsafeBufferPointer { ptr in
-                            if let base = ptr.baseAddress { ch.initialize(from: base, count: samples.count) }
-                        }
-                        if let converted = convertBuffer(srcBuf, to: fmt, converter: &converter) {
-                            fedSeconds += Double(converted.frameLength) / fmt.sampleRate
-                            cont.yield(AnalyzerInput(buffer: converted))
-                        }
-                    }
-                }
-
-                let queued = pendingBuffers
-                pendingBuffers.removeAll()
-                pendingFrames = 0
-                for buf in queued {
+                try preroll.drain { buf in
                     if let converted = convertBuffer(buf, to: fmt, converter: &converter) {
                         fedSeconds += Double(converted.frameLength) / fmt.sampleRate
                         cont.yield(AnalyzerInput(buffer: converted))
@@ -507,12 +418,14 @@ private final class ModernAnalyzerStream {
                 do {
                     for try await r in transcriber.results {
                         guard let self else { break }
-                        let valid = self.lock.withLock { !self.stopped && gen == self.generation }
+                        let valid = self.lock.withLock { () -> Bool in !self.stopped && gen == self.generation }
                         if !valid { break }
                         let text = String(r.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !text.isEmpty else { continue }
                         let endSec = CMTimeGetSeconds(r.range.end)
-                        self.lock.withLock {
+                        let startSec = r.range.start.seconds
+                        guard startSec.isFinite, endSec.isFinite, endSec >= startSec else { continue }
+                        self.lock.withLock { () -> Void in
                             if r.isFinal {
                                 self.lastVolatile = ""
                                 self.lastCutDraft = ""
@@ -534,12 +447,13 @@ private final class ModernAnalyzerStream {
                             text: text,
                             isFinal: r.isFinal,
                             lang: langCode,
-                            cut: false
+                            cut: false,
+                            range: max(0, startSec)..<max(0, endSec)
                         ))
                     }
                 } catch {
                     guard let self else { return }
-                    let valid = self.lock.withLock { !self.stopped && gen == self.generation }
+                    let valid = self.lock.withLock { () -> Bool in !self.stopped && gen == self.generation }
                     if valid {
                         self.onError("语音识别异常：\(error.localizedDescription)")
                     }
@@ -551,7 +465,7 @@ private final class ModernAnalyzerStream {
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 250_000_000)
                     guard let self else { break }
-                    let cutPoint: Double? = self.lock.withLock {
+                    let cutPoint: Double? = self.lock.withLock { () -> Double? in
                         guard !self.stopped && gen == self.generation && !self.cutting else { return nil }
                         let draft = self.lastVolatile
                         guard !draft.isEmpty,
@@ -570,7 +484,7 @@ private final class ModernAnalyzerStream {
                     }
                     if let through = cutPoint {
                         try? await newAnalyzer.finalize(through: CMTime(seconds: through, preferredTimescale: 1000))
-                        self.lock.withLock {
+                        self.lock.withLock { () -> Void in
                             self.lastCutThrough = max(self.lastCutThrough, through)
                             self.cutting = false
                         }
@@ -578,12 +492,12 @@ private final class ModernAnalyzerStream {
                 }
             }
 
-            lock.withLock {
-                readerTask = reader
-                cutTask = cutter
+            lock.withLock { () -> Void in
+                if stopped { reader.cancel(); cutter.cancel() }
+                else { readerTask = reader; cutTask = cutter }
             }
         } catch {
-            let valid = lock.withLock { !stopped && gen == generation }
+            let valid = lock.withLock { () -> Bool in !stopped && gen == generation }
             if valid {
                 onError("无法启动设备端语音模型（\(langCode)）：\(error.localizedDescription)")
             }
@@ -593,12 +507,17 @@ private final class ModernAnalyzerStream {
 
 // MARK: - Legacy macOS 14.4–15 SFSpeechRecognizer Fallback
 
-private final class LegacySpeechStream {
+private final class LegacySpeechStream: LocaleSpeechStream {
+    var ready: Bool { true }
     private let queue = DispatchQueue(label: "com.verba.speechstream.legacy")
     private var langCode: String
     private var recognizer: SFSpeechRecognizer?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
+    private var fedSeconds: Double = 0
+    private var sessionOffset: Double = 0
+    private var lastRange = 0.0..<0.0
+    private var sessionGeneration = 0
     private var sessionStartedAt = Date()
     private var lastTranscript = ""
     private var committedPrefix = ""
@@ -608,25 +527,15 @@ private final class LegacySpeechStream {
     private var onError: ((String) -> Void)?
 
     init(langCode: String) {
-        self.langCode = langCode == "auto" ? "en" : langCode
+        self.langCode = langCode
     }
 
     func start(onResult: @escaping (RecognizedSegment) -> Void, onError: @escaping (String) -> Void) {
-        queue.sync {
+        queue.sync { () -> Void in
             self.onResult = onResult
             self.onError = onError
             self.running = true
-            self.openSessionLocked(replaySamples: nil)
-        }
-    }
-
-    func switchLanguage(to newCode: String, replaySamples: [Float]) {
-        let resolved = newCode == "auto" ? "en" : newCode
-        queue.async { [weak self] in
-            guard let self, self.running, resolved != self.langCode else { return }
-            self.flushFinalLocked(cut: true)
-            self.langCode = resolved
-            self.openSessionLocked(replaySamples: replaySamples)
+            self.openSessionLocked()
         }
     }
 
@@ -636,12 +545,13 @@ private final class LegacySpeechStream {
             if !self.rotating && Date().timeIntervalSince(self.sessionStartedAt) >= 50 {
                 self.rotateSessionLocked()
             }
+            self.fedSeconds += Double(buffer.frameLength) / buffer.format.sampleRate
             self.request?.append(buffer)
         }
     }
 
     func stop() {
-        queue.sync {
+        queue.sync { () -> Void in
             self.running = false
             self.flushFinalLocked(cut: true)
             self.teardownLocked()
@@ -663,7 +573,7 @@ private final class LegacySpeechStream {
     private func flushFinalLocked(cut: Bool) {
         let trimmed = remainingTailLocked()
         if !trimmed.isEmpty {
-            onResult?(RecognizedSegment(text: trimmed, isFinal: true, lang: langCode, cut: cut))
+            onResult?(RecognizedSegment(text: trimmed, isFinal: true, lang: langCode, cut: cut, range: lastRange))
         }
         lastTranscript = ""
         committedPrefix = ""
@@ -681,46 +591,42 @@ private final class LegacySpeechStream {
     private func rotateSessionLocked() {
         rotating = true
         flushFinalLocked(cut: false)
-        openSessionLocked(replaySamples: nil)
+        openSessionLocked()
         rotating = false
     }
 
-    private func openSessionLocked(replaySamples: [Float]?) {
+    private func openSessionLocked() {
+        sessionGeneration += 1
+        let generation = sessionGeneration
+        sessionOffset = fedSeconds
         teardownLocked()
         let locale = Languages.locale(for: langCode)
         let rec = SFSpeechRecognizer(locale: locale)
-        guard let rec, rec.isAvailable else { return }
+        guard let rec, rec.isAvailable, rec.supportsOnDeviceRecognition else {
+            onError?(FileImportError.recognizerUnavailable(langCode).localizedDescription)
+            return
+        }
 
         let req = SFSpeechAudioBufferRecognitionRequest()
         req.shouldReportPartialResults = true
         req.addsPunctuation = true
-        if rec.supportsOnDeviceRecognition {
-            req.requiresOnDeviceRecognition = true
-        }
+        req.requiresOnDeviceRecognition = true
 
         recognizer = rec
         request = req
         sessionStartedAt = Date()
         let genLanguage = langCode
 
-        if let samples = replaySamples, !samples.isEmpty,
-           let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false),
-           let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(samples.count)) {
-            buf.frameLength = AVAudioFrameCount(samples.count)
-            if let ch = buf.floatChannelData?[0] {
-                samples.withUnsafeBufferPointer { ptr in
-                    if let base = ptr.baseAddress { ch.initialize(from: base, count: samples.count) }
-                }
-                req.append(buf)
-            }
-        }
-
         task = rec.recognitionTask(with: req) { [weak self] result, error in
             guard let self else { return }
             self.queue.async {
-                guard self.running else { return }
+                guard self.running && self.sessionGeneration == generation else { return }
                 if let result {
                     let formatted = result.bestTranscription.formattedString
+                    let segments = result.bestTranscription.segments
+                    let start = segments.first?.timestamp ?? 0
+                    let end = segments.last.map { $0.timestamp + $0.duration } ?? start
+                    self.lastRange = (self.sessionOffset + start)..<(self.sessionOffset + max(start, end))
                     self.lastTranscript = formatted
                     let delta = self.remainingTailLocked()
                     if !delta.isEmpty {
@@ -728,14 +634,14 @@ private final class LegacySpeechStream {
                             text: delta,
                             isFinal: result.isFinal,
                             lang: genLanguage,
-                            cut: false
+                            cut: false, range: self.lastRange
                         ))
                         if result.isFinal {
                             self.committedPrefix = formatted
                         }
                     }
                     if result.isFinal {
-                        self.openSessionLocked(replaySamples: nil)
+                        self.openSessionLocked()
                     }
                 } else if let error {
                     if SpeechPermission.isDictationBlockedError(error) {
@@ -744,41 +650,245 @@ private final class LegacySpeechStream {
                         return
                     }
                     self.flushFinalLocked(cut: true)
-                    self.openSessionLocked(replaySamples: nil)
+                    self.openSessionLocked()
                 }
             }
         }
     }
 }
 
-// MARK: - Language Auto-Detector
+enum LanguageProbe {
+    static var candidates: [String] {
+        Locale.preferredLanguages.first?.hasPrefix("zh") == true ? ["zh-CN", "en"] : ["en", "zh-CN"]
+    }
 
-final class LanguageDetector {
-    func detectLanguageCode(for text: String, fallback: String) -> String {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 12 else { return fallback }
+    private static let functionWords: Set<String> = [
+        "a", "an", "the", "we", "are", "and", "but", "for", "have", "has", "i", "in", "is", "it", "of",
+        "on", "our", "that", "this", "to", "with", "will", "would", "you", "your", "they", "can", "at"
+    ]
+    private static let connectors = ["我们", "今天", "因为", "如果", "然后", "这个", "但是", "所以", "可以", "的", "了", "是", "在", "和", "要"]
 
-        let hasKana = trimmed.unicodeScalars.contains { s in
-            (0x3040...0x309F).contains(s.value) || (0x30A0...0x30FF).contains(s.value)
+    static func score(_ text: String, language: String) -> Double {
+        let words = text.lowercased().split { !$0.isLetter }.map(String.init)
+        let han = text.unicodeScalars.filter { (0x3400...0x9fff).contains($0.value) }.count
+        if language.hasPrefix("zh") {
+            guard han > 0 else { return -1 }
+            let hits = connectors.filter { text.contains($0) }.count
+            return min(1.2, Double(han) / 12) + min(3, Double(hits) * 0.8)
         }
-        if hasKana { return "ja" }
+        let latin = words.filter { $0.utf8.allSatisfy { (97...122).contains($0) } }
+        guard !latin.isEmpty else { return -1 }
+        let hits = Set(latin).intersection(functionWords).count
+        let fragments = latin.filter { $0.count < 3 && !functionWords.contains($0) }.count
+        return min(1.2, Double(Set(latin).count) / 6) + min(3, Double(hits) * 0.85)
+            - Double(fragments) / Double(latin.count)
+    }
+}
 
-        let hasHangul = trimmed.unicodeScalars.contains { s in
-            (0xAC00...0xD7AF).contains(s.value) || (0x1100...0x11FF).contains(s.value)
+/// Both local decoders hear the same startup samples. Commit only the winner's buffered results.
+final class OnDeviceSpeechStream {
+    private final class Candidate {
+        let offset: Double
+        var stream: LocaleSpeechStream?
+        var finals: [RecognizedSegment] = []
+        var draft: RecognizedSegment?
+        var score: Double {
+            let results = finals.suffix(2) + [draft].compactMap { $0 }
+            return results.map { LanguageProbe.score($0.text, language: $0.lang) }.max() ?? -.infinity
         }
-        if hasHangul { return "ko" }
+        init(offset: Double) { self.offset = offset }
+    }
 
-        let hanCount = trimmed.unicodeScalars.filter { (0x4E00...0x9FFF).contains($0.value) }.count
-        if hanCount >= 4 { return "zh-CN" }
+    private let queue = DispatchQueue(label: "com.verba.recognizer")
+    private let code: String
+    private let energy = VoiceActivity()
+    private var candidates: [String: Candidate] = [:]
+    private var locked: String?
+    private var frames = 0
+    private var lastVoice: Double?
+    private var lastVoiceAt: Double?
+    private var committedThrough = 0.0
+    private var nextProbeAfter = 0.0
+    private var replay: [AVAudioPCMBuffer] = []
+    private var replayFrames = 0
+    private var deadline: DispatchWorkItem?
+    private var result: ((RecognizedSegment) -> Void)?
+    private var error: ((String) -> Void)?
 
-        if fallback.hasPrefix("zh") || fallback == "ja" || fallback == "ko" {
-            let asciiLetters = trimmed.unicodeScalars.filter {
-                $0.isASCII && (($0.value >= 65 && $0.value <= 90) || ($0.value >= 97 && $0.value <= 122))
-            }.count
-            if asciiLetters >= 20 && hanCount == 0 && !hasKana && !hasHangul {
-                return "en"
+    typealias OpenLocale = (String, @escaping (RecognizedSegment) -> Void, @escaping (String) -> Void) -> LocaleSpeechStream
+    private let openLocale: OpenLocale
+
+    init(langCode: String, openLocale: @escaping OpenLocale = OnDeviceSpeechStream.startLocale) {
+        code = langCode
+        self.openLocale = openLocale
+    }
+
+    func start(onResult: @escaping (RecognizedSegment) -> Void, onError: @escaping (String) -> Void) {
+        queue.sync { () -> Void in
+            result = onResult
+            error = onError
+            locked = code == "auto" ? nil : code
+            for lang in code == "auto" ? LanguageProbe.candidates : [code] { open(lang, offset: 0) }
+        }
+    }
+
+    private func open(_ lang: String, offset: Double) {
+        let candidate = Candidate(offset: offset)
+        candidates[lang] = candidate
+        let receive: (RecognizedSegment) -> Void = { [weak self, weak candidate] segment in
+            guard let self, let candidate else { return }
+            self.queue.async {
+                guard self.candidates[lang] === candidate else { return }
+                self.receive(segment, candidate)
             }
         }
-        return fallback
+        let failed: (String) -> Void = { [weak self, weak candidate] message in
+            guard let self, let candidate else { return }
+            self.queue.async {
+                guard self.candidates[lang] === candidate else { return }
+                self.candidates.removeValue(forKey: lang)?.stream?.stop()
+                if let remaining = self.candidates.keys.first { self.select(remaining) }
+                else { self.error?(message) }
+            }
+        }
+        candidate.stream = openLocale(lang, receive, failed)
+    }
+
+    static func startLocale(_ lang: String, receive: @escaping (RecognizedSegment) -> Void,
+                            failed: @escaping (String) -> Void) -> LocaleSpeechStream {
+        if #available(macOS 26, *), SpeechTranscriber.isAvailable {
+            let stream = ModernAnalyzerStream(langCode: lang, onResult: receive, onError: failed)
+            stream.start()
+            return stream
+        }
+        let stream = LegacySpeechStream(langCode: lang)
+        stream.start(onResult: receive, onError: failed)
+        return stream
+    }
+
+    func append(_ buffer: AVAudioPCMBuffer) {
+        queue.async {
+            guard !self.candidates.isEmpty else { return }
+            if self.code == "auto" {
+                let now = Double(self.frames) / 16_000
+                if self.energy.hasSpeech(buffer) {
+                    let wall = ProcessInfo.processInfo.systemUptime
+                    if let last = self.lastVoice, let lastAt = self.lastVoiceAt, max(now - last, wall - lastAt) >= 8 {
+                        self.probe(replaying: false)
+                    }
+                    self.lastVoice = now
+                    self.lastVoiceAt = wall
+                }
+                self.replay.append(buffer)
+                self.replayFrames += Int(buffer.frameLength)
+                while self.replayFrames > 128_000, let first = self.replay.first {
+                    self.replayFrames -= Int(first.frameLength)
+                    self.replay.removeFirst()
+                }
+            }
+            self.frames += Int(buffer.frameLength)
+            for candidate in self.candidates.values { candidate.stream?.append(buffer) }
+        }
+    }
+
+    private func probe(replaying: Bool) {
+        guard let locked, code == "auto" else { return }
+        self.locked = nil
+        let other = locked == "en" ? "zh-CN" : "en"
+        var offset = Double(frames - replayFrames) / 16_000
+        let buffers = replay.filter { buffer in
+            let start = offset
+            offset += Double(buffer.frameLength) / 16_000
+            return replaying && start >= committedThrough - 0.001
+        }
+        let length = buffers.reduce(0) { $0 + Int($1.frameLength) }
+        open(other, offset: Double(frames - length) / 16_000)
+        for buffer in buffers { candidates[other]?.stream?.append(buffer) }
+    }
+
+    private func receive(_ raw: RecognizedSegment, _ candidate: Candidate) {
+        let range = (raw.range.lowerBound + candidate.offset)..<(raw.range.upperBound + candidate.offset)
+        guard range.upperBound > committedThrough || range.isEmpty else { return }
+        let seg = RecognizedSegment(text: raw.text, isFinal: raw.isFinal, lang: raw.lang, cut: raw.cut, range: range)
+        if locked == seg.lang {
+            if code == "auto", Double(frames) / 16_000 >= nextProbeAfter,
+               seg.text.count >= 8, LanguageProbe.score(seg.text, language: seg.lang) < 1.1 {
+                probe(replaying: true)
+            } else {
+                deliver(seg)
+                return
+            }
+        }
+        if seg.isFinal { candidate.finals.append(seg); candidate.draft = nil }
+        else { candidate.draft = seg }
+        if candidates.values.contains(where: { $0.stream?.ready == false }), candidate.finals.count <= 1,
+           candidate.score >= 1.6 {
+            let preview = candidate.finals.first ?? seg
+            result?(RecognizedSegment(text: preview.text, isFinal: false, lang: preview.lang, cut: false, range: preview.range))
+        }
+        let scores = candidates.values.map(\.score).sorted(by: >)
+        if scores.count == 2 && scores[1].isFinite && scores[0] >= 1.8 && scores[0] - scores[1] > 0.55 {
+            choose()
+        } else if deadline == nil {
+            scheduleDecision(in: (scores.first ?? 0) < 1.6 ? 5 : 2)
+
+        }
+    }
+
+    private func scheduleDecision(in seconds: Double) {
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            if self.candidates.values.contains(where: { $0.stream?.ready == false }) {
+                // Keep both decoders alive until the slower language asset is ready.
+                self.scheduleDecision(in: 2)
+            } else {
+                self.choose()
+            }
+        }
+        deadline = item
+        queue.asyncAfter(deadline: .now() + seconds, execute: item)
+    }
+
+    private func choose() {
+        let order = LanguageProbe.candidates
+        if let winner = order.filter({ candidates[$0] != nil }).max(by: {
+            candidates[$0]!.score < candidates[$1]!.score
+        }) { select(winner) }
+    }
+
+    private func select(_ lang: String) {
+        deadline?.cancel()
+        deadline = nil
+        locked = lang
+        nextProbeAfter = Double(frames) / 16_000 + 3
+        for other in Array(candidates.keys) where other != lang {
+            candidates.removeValue(forKey: other)?.stream?.stop()
+        }
+        guard let candidate = candidates[lang] else { return }
+        for seg in candidate.finals { deliver(seg) }
+        if let draft = candidate.draft { deliver(draft) }
+        candidate.finals.removeAll()
+        candidate.draft = nil
+    }
+
+    private func deliver(_ seg: RecognizedSegment) {
+        if seg.isFinal { committedThrough = max(committedThrough, seg.range.upperBound) }
+        result?(seg)
+    }
+
+    @discardableResult
+    func stop() -> [RecognizedSegment] {
+        queue.sync { () -> [RecognizedSegment] in
+            var buffered: [RecognizedSegment] = []
+            result = { buffered.append($0) }
+            deadline?.cancel()
+            if locked == nil { choose() }
+            for candidate in candidates.values { candidate.stream?.stop() }
+            candidates.removeAll()
+            replay.removeAll()
+            result = nil
+            error = nil
+            return buffered
+        }
     }
 }

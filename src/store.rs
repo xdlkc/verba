@@ -124,6 +124,8 @@ pub struct NoteTerm {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct MeetingNotes {
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub speaker_names: HashMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub summary: String,
@@ -489,6 +491,17 @@ impl SessionStore {
 
     pub fn set_notes(&mut self, id: &str, notes: MeetingNotes) -> Result<()> {
         if let Some(s) = self.get_mut(id) {
+            for (voice, name) in &notes.speaker_names {
+                if s.lines
+                    .iter()
+                    .any(|l| l.voice.is_some_and(|v| v.to_string() == *voice))
+                {
+                    s.voice_names
+                        .get_or_insert_with(HashMap::new)
+                        .entry(voice.clone())
+                        .or_insert_with(|| name.clone());
+                }
+            }
             s.notes = Some(notes);
             self.save(id)?;
         }

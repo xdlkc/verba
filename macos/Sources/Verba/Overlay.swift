@@ -5,10 +5,14 @@ import Carbon.HIToolbox
 
 final class GlobalHotkey {
     private var hotKeyRef: EventHotKeyRef?
+    private var lockKeyRef: EventHotKeyRef?
     private var handlerRef: EventHandlerRef?
     private let onTrigger: () -> Void
 
-    init(onTrigger: @escaping () -> Void) {
+    private let onLock: () -> Void
+
+    init(onTrigger: @escaping () -> Void, onLock: @escaping () -> Void) {
+        self.onLock = onLock
         self.onTrigger = onTrigger
         register()
     }
@@ -21,10 +25,14 @@ final class GlobalHotkey {
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
         InstallEventHandler(
             GetApplicationEventTarget(),
-            { _, _, userData in
-                guard let userData else { return noErr }
+            { _, event, userData in
+                var key = EventHotKeyID()
+                guard let userData, GetEventParameter(event, EventParamName(kEventParamDirectObject),
+                    EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &key) == noErr,
+                    key.signature == 0x5652_4241 else { return OSStatus(eventNotHandledErr) }
                 let me = Unmanaged<GlobalHotkey>.fromOpaque(userData).takeUnretainedValue()
-                DispatchQueue.main.async { me.onTrigger() }
+                let lock = key.id == 2
+                DispatchQueue.main.async { if lock { me.onLock() } else { me.onTrigger() } }
                 return noErr
             },
             1,
@@ -35,9 +43,12 @@ final class GlobalHotkey {
         let id = EventHotKeyID(signature: OSType(0x5652_4241), id: 1) // 'VRBA'
         let modifiers = UInt32(controlKey | optionKey)
         RegisterEventHotKey(UInt32(kVK_ANSI_S), modifiers, id, GetApplicationEventTarget(), 0, &hotKeyRef)
+        RegisterEventHotKey(UInt32(kVK_ANSI_L), modifiers, EventHotKeyID(signature: id.signature, id: 2),
+                            GetApplicationEventTarget(), 0, &lockKeyRef)
     }
 
     deinit {
+        if let lockKeyRef { UnregisterEventHotKey(lockKeyRef) }
         if let hotKeyRef { UnregisterEventHotKey(hotKeyRef) }
         if let handlerRef { RemoveEventHandler(handlerRef) }
     }
@@ -156,47 +167,19 @@ final class SubtitleOverlayController: NSObject, NSWindowDelegate {
     }
 
     private func buildSubtitleStrings() -> (String, String, Bool) {
-        let lines = model.liveSession?.lines ?? []
-        let lastLine = lines.last
-        let draft = model.draft
-
-        let src: String
-        if let d = draft, !d.src.isEmpty {
-            src = d.src
-        } else if let l = lastLine {
-            src = l.shown
-        } else {
-            src = ""
+        let session = model.liveSession
+        if let d = model.draft {
+            let who = session?.speakerLabel(speaker: d.speaker, voice: d.voice, via: d.via) ?? "对方"
+            return ("\(who)：\(d.src)", d.dst ?? "…", false)
         }
-
-        let dst: String
-        if let d = draft, let dd = d.dst, !dd.isEmpty {
-            if let l = lastLine, let ld = l.dst, !ld.isEmpty, d.src.count < 14 {
-                dst = "\(ld) \(dd)"
-            } else {
-                dst = dd
-            }
-        } else {
-            let recentDst = lines.suffix(2).compactMap { $0.dst }.filter { !$0.isEmpty }
-            if !recentDst.isEmpty {
-                dst = recentDst.joined(separator: " ")
-            } else if !src.isEmpty {
-                dst = "正在翻译…"
-            } else {
-                dst = ""
-            }
+        if let session, let line = session.lines.last {
+            return ("\(session.speakerLabel(for: line))：\(line.shown)", line.dst ?? "…", false)
         }
-
-        if src.isEmpty && dst.isEmpty {
-            let hint = model.listening
-                ? "正在聆听系统声音…（直接按住拖动位置 · 右下角调大小）"
-                : "字幕浮层已就绪（直接拖动调整位置 · 双击恢复居中）"
-            return ("", hint, true)
-        }
-        return (src, dst, false)
+        return ("", model.listening ? "正在聆听系统声音…" : "字幕浮层已就绪", true)
     }
 
     func toggleManual() {
+        if isLocked { enterEditMode(); return }
         if !shown || manuallyHidden {
             manuallyHidden = false
             isLocked = false
@@ -209,6 +192,14 @@ final class SubtitleOverlayController: NSObject, NSWindowDelegate {
             manuallyHidden = true
             model.overlayVisible = false
             hideWindow()
+        }
+    }
+
+    func toggleLock() {
+        if isLocked || !shown { enterEditMode() }
+        else {
+            setCollapsed(false)
+            isLocked = true
         }
     }
 
@@ -289,7 +280,7 @@ final class SubtitleOverlayController: NSObject, NSWindowDelegate {
         }
 
         // Only tuck away when auto-hide elapsed AND cursor isn't hovering/dragging AND real subtitles have ended
-        if model.settings.overlayMode == "auto",
+        if model.settings.overlayMode == "auto", !isLocked,
            !view.hover,
            !view.isResizing,
            !view.isStatus,
@@ -307,7 +298,7 @@ final class SubtitleOverlayController: NSObject, NSWindowDelegate {
     }
 
     fileprivate func toggleMic() {
-        model.roomMicEnabled.toggle()
+        model.setRoomMicEnabled(!model.roomMicEnabled)
         syncFromModel()
     }
 
@@ -348,9 +339,9 @@ final class SubtitleOverlayController: NSObject, NSWindowDelegate {
             return
         }
 
-        view.transLines = view.neededLines(barWidth: width)
         let h = view.barHeight(fontSize: fontSize)
-        panel.setFrame(NSRect(x: origin.x - m, y: origin.y - m, width: width + 2 * m, height: h + 2 * m), display: true)
+        let frame = NSRect(x: origin.x - m, y: origin.y - m, width: width + 2 * m, height: h + 2 * m)
+        if panel.frame != frame { panel.setFrame(frame, display: true) }
         view.needsDisplay = true
     }
 
@@ -425,7 +416,6 @@ final class SubtitleOverlayController: NSObject, NSWindowDelegate {
         let newW = max(420, min(maxW, resizeStartWidth + dx))
         width = newW
         fontSize = max(16, min(44, (resizeStartFont * newW / resizeStartWidth).rounded()))
-        view.transLines = view.neededLines(barWidth: width)
         let newH = view.barHeight(fontSize: fontSize)
         origin.y = max(screen.visibleFrame.minY + 8, resizeStartTop - newH)
         layout()
@@ -450,7 +440,6 @@ private final class OverlayView: NSView {
     var collapsed = false
     var isLocked = false
     var isResizing = false
-    var transLines = 1
     var micOn = false
     var listening = false
 
@@ -498,7 +487,7 @@ private final class OverlayView: NSView {
     func barHeight(fontSize fs: CGFloat) -> CGFloat {
         let bottomPad = 12 * k(fs)
         let topPad = topToolbarHeight + 6
-        var h = topPad + bottomPad + lineHeight(srcFont(fs)) + 5 * k(fs) + lineHeight(transFont(fs)) * CGFloat(transLines)
+        var h = topPad + bottomPad + 2 * lineHeight(srcFont(fs)) + 5 * k(fs) + lineHeight(transFont(fs)) * 2
         if alert != nil { h += alertHeight(fs) + 6 * k(fs) }
         return ceil(max(96, h))
     }
@@ -593,6 +582,11 @@ private final class OverlayView: NSView {
             p.stroke()
         }
 
+        if isLocked {
+            ("已锁定穿透 · ⌃⌥S 解锁" as NSString).draw(at: NSPoint(x: bar.minX + 14, y: bar.maxY - 22),
+                withAttributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.white.withAlphaComponent(0.7)])
+        }
+
         // Subtitle Text
         let fs = fontSize
         let padX = 24 * k(fs)
@@ -605,15 +599,15 @@ private final class OverlayView: NSView {
         var y = inner.maxY
 
         let center = NSMutableParagraphStyle()
-        center.alignment = .center
+        center.alignment = .left
         center.lineBreakMode = .byWordWrapping
 
-        func drawSub(_ text: String, font: NSFont, color: NSColor, maxLines: Int) {
+        func drawSub(_ text: String, font: NSFont, color: NSColor, maxLines: Int, speakerPrefix: String = "") {
             let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color, .paragraphStyle: center]
             let maxH = lineHeight(font) * CGFloat(maxLines)
-            let fitted = fitTail(text, attrs: attrs, width: inner.width, maxHeight: maxH + 1)
+            let fitted = fitTail(text, prefix: speakerPrefix, attrs: attrs, width: inner.width, maxHeight: maxH + 1)
             let h = min(maxH, height(of: fitted, attrs: attrs, width: inner.width))
-            let rect = NSRect(x: inner.minX, y: y - maxH, width: inner.width, height: h)
+            let rect = NSRect(x: inner.minX, y: y - h, width: inner.width, height: h)
             (fitted as NSString).draw(with: rect, options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attrs)
             y -= maxH
         }
@@ -632,13 +626,16 @@ private final class OverlayView: NSView {
         }
 
         let srcText = isStatus ? "" : source
-        drawSub(srcText, font: srcFont(fs), color: NSColor.white.withAlphaComponent(0.65), maxLines: 1)
+        let separator = srcText.firstIndex(of: "：")
+        let tag = separator.map { String(srcText[...$0]) } ?? ""
+        let words = String(srcText.dropFirst(tag.count))
+        drawSub(words, font: srcFont(fs), color: NSColor.white.withAlphaComponent(0.65), maxLines: 2, speakerPrefix: tag)
         y -= 4 * k(fs)
         drawSub(
             translation,
             font: transFont(fs),
             color: isStatus ? NSColor.white.withAlphaComponent(0.78) : .white,
-            maxLines: transLines
+            maxLines: 2
         )
     }
 
@@ -668,13 +665,6 @@ private final class OverlayView: NSView {
         }
     }
 
-    func neededLines(barWidth: CGFloat) -> Int {
-        let fs = fontSize
-        let attrs: [NSAttributedString.Key: Any] = [.font: transFont(fs)]
-        let w = max(60, barWidth - 48 * k(fs))
-        return height(of: translation, attrs: attrs, width: w) > lineHeight(transFont(fs)) * 1.3 ? 2 : 1
-    }
-
     private func height(of s: String, attrs: [NSAttributedString.Key: Any], width: CGFloat) -> CGFloat {
         ceil((s as NSString).boundingRect(
             with: NSSize(width: max(width, 40), height: .greatestFiniteMagnitude),
@@ -683,20 +673,20 @@ private final class OverlayView: NSView {
         ).height)
     }
 
-    private func fitTail(_ text: String, attrs: [NSAttributedString.Key: Any], width: CGFloat, maxHeight: CGFloat) -> String {
-        if text.isEmpty || height(of: text, attrs: attrs, width: width) <= maxHeight { return text }
+    private func fitTail(_ text: String, prefix: String, attrs: [NSAttributedString.Key: Any], width: CGFloat, maxHeight: CGFloat) -> String {
+        if height(of: prefix + text, attrs: attrs, width: width) <= maxHeight { return prefix + text }
         let chars = Array(text)
         var lo = 0
         var hi = chars.count
         while lo < hi {
             let mid = (lo + hi) / 2
-            if height(of: "…" + String(chars[mid...]), attrs: attrs, width: width) <= maxHeight {
+            if height(of: prefix + "…" + String(chars[mid...]), attrs: attrs, width: width) <= maxHeight {
                 hi = mid
             } else {
                 lo = mid + 1
             }
         }
-        return "…" + String(chars[min(lo, chars.count)...])
+        return prefix + "…" + String(chars[min(lo, chars.count)...])
     }
 
     // MARK: - Direct Mouse Down / Native OS Window Drag / Resize

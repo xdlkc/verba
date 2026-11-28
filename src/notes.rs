@@ -175,7 +175,12 @@ pub fn build_prompt(
     }
 
     p.push('\n');
-    p.push_str(&format_spec(language, !names.is_empty(), is_final, frozen));
+    p.push_str(&format_spec(
+        language,
+        lines.iter().any(|l| l.voice.is_some()),
+        is_final,
+        frozen,
+    ));
     p
 }
 
@@ -199,8 +204,9 @@ fn format_spec(language: &str, voices: bool, is_final: bool, frozen: usize) -> S
                       \"fishbone\": null or {{\"question\": \"the problem or question\", \"branches\": [{{\"label\": \"2-6 words\", \"detail\": \"one short line\", \"t\": seconds, \"evidence\": [\"L5\"]}}]}}}}],\n\
           \"conclusions\": [{{\"text\": \"...\", \"evidence\": [\"L7\", \"L8\"]}}],\n\
           \"todos\": [{{\"text\": \"...\", \"owner\": {owner_hint}, \"evidence\": [\"L9\"]}}],\n\
-          \"terms\": [{{\"name\": \"correct spelling\", \"note\": \"who or what, a few words\", \"heard\": [\"how it was misrecognised\"]}}]}}\n\
+          \"speakerNames\": {{}},\n          \"terms\": [{{\"name\": \"correct spelling\", \"note\": \"who or what, a few words\", \"heard\": [\"how it was misrecognised\"]}}]}}\n\
          Rules (be brief: these notes are read at a glance during the meeting):\n\
+         - speakerNames is optional. Map a numbered speaker ID to a real name only when self-introduction or an unambiguous direct address identifies that person. Never infer identity from a mentioned name; omit uncertain speakers.\n\
          - title: a name for the whole meeting, like a calendar entry (at most 12 Chinese characters or 6 words; no date, no quotes, not \"会议\" alone). Keep the current title unless the meeting's subject has clearly changed.\n\
          - summary: at most 3 short sentences.\n\
          - Topics in time order, {topics_rule}. A topic is a stretch of the meeting, usually 3-10 minutes, not a single remark: start a new one only when the subject clearly changes and the current topic started at least 2 minutes before the newest line{per_update}. Otherwise add to the current one, and merge small neighbouring topics.\n\
@@ -257,6 +263,17 @@ pub fn parse_notes(raw: &str, times: &[f64], started_at: f64) -> Option<MeetingN
         ..Default::default()
     };
 
+    if let Some(names) = root.get("speakerNames").and_then(Value::as_object) {
+        for (key, value) in names {
+            if let Ok(id @ 1..=8) = key.parse::<i32>()
+                && let Some(name) = value.as_str().map(str::trim)
+                && !name.is_empty()
+                && name.chars().count() <= 80
+            {
+                notes.speaker_names.insert(id.to_string(), name.to_string());
+            }
+        }
+    }
     if let Some(title) = root.get("title").and_then(|v| v.as_str()) {
         let cleaned = title
             .trim()
@@ -886,7 +903,12 @@ async fn long_final(
             format_clock(last - first)
         ));
     }
-    merge_prompt.push_str(&format_spec(language, !names.is_empty(), true, 0));
+    merge_prompt.push_str(&format_spec(
+        language,
+        lines.iter().any(|l| l.voice.is_some()),
+        true,
+        0,
+    ));
 
     for _ in 0..2 {
         let resp = loom

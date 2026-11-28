@@ -8,12 +8,7 @@ VERSION="$(tr -d ' \n\r' < "$ROOT/VERSION")"
 DEV_FLAG=""
 SWIFT_CONFIG="release"
 
-# On CLT-only macOS 27 installations without Xcode, MacOSX27.2.sdk requires SwiftUIMacros
-# which is not bundled in CLT; MacOSX26.5.sdk compiles SwiftUI cleanly.
-if [[ -z "${SDKROOT:-}" && -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk" ]] && \
-   [[ "$(xcode-select -p 2>/dev/null || true)" == "/Library/Developer/CommandLineTools" ]]; then
-  export SDKROOT="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
-fi
+source "$ROOT/scripts/swiftpm.sh"
 
 for arg in "$@"; do
   case "$arg" in
@@ -37,8 +32,8 @@ if [[ ! -x "$ENGINE_BIN" ]]; then
 fi
 
 echo "==> [2/5] Building macOS Swift targets ($SWIFT_CONFIG)..."
-swift build -c "$SWIFT_CONFIG" --package-path "$ROOT/macos"
-SWIFT_BIN_DIR="$(swift build -c "$SWIFT_CONFIG" --package-path "$ROOT/macos" --show-bin-path)"
+swiftpm build -c "$SWIFT_CONFIG" --package-path "$ROOT/macos"
+SWIFT_BIN_DIR="$(swiftpm build -c "$SWIFT_CONFIG" --package-path "$ROOT/macos" --show-bin-path)"
 VERBA_BIN="$SWIFT_BIN_DIR/Verba"
 ICON_BIN="$SWIFT_BIN_DIR/VerbaIcon"
 
