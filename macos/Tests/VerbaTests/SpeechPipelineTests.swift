@@ -174,3 +174,41 @@ func senderFlushesLatestAfterInflightAndFinalCancelsThrottledDraft() async {
     try preroll.drain { samples += UnsafeBufferPointer(start: $0.floatChannelData![0], count: Int($0.frameLength)) }
     #expect(samples == (0..<10_240).map { Float($0 / 320) })
 }
+
+private func secondOfSilence() throws -> AVAudioPCMBuffer {
+    let format = try #require(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000,
+                                             channels: 1, interleaved: false))
+    let silence = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16_000))
+    silence.frameLength = 16_000
+    silence.floatChannelData![0].update(repeating: 0, count: 16_000)
+    return silence
+}
+
+@Test func failedMixKeepsBothOriginalTracksForRecovery() async throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let writer = AudioFileWriter(folder: folder)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let silence = try secondOfSilence()
+    writer.appendSystem(silence, elapsedFrames: 16_000)
+    let room = folder.appendingPathComponent("room.caf")
+    try Data("broken room track".utf8).write(to: room)
+    #expect(await writer.finish() == false)
+    #expect(try Data(contentsOf: room) == Data("broken room track".utf8))
+    #expect(AudioFileWriter.playbackURL(in: folder)?.lastPathComponent == "system.caf")
+    try FileManager.default.removeItem(at: folder.appendingPathComponent("system.caf"))
+    #expect(AudioFileWriter.playbackURL(in: folder)?.lastPathComponent == "room.caf")
+}
+
+@Test func completedMixPublishesOnePlayableFile() async throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let writer = AudioFileWriter(folder: folder)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let silence = try secondOfSilence()
+    writer.appendSystem(silence, elapsedFrames: 16_000)
+    writer.appendRoom(silence, elapsedFrames: 16_000)
+    try #require(await writer.finish())
+    let file = try #require(AudioFileWriter.playbackURL(in: folder))
+    #expect(file.lastPathComponent == "system.m4a")
+    #expect(try AVAudioFile(forReading: file).length > 0)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == ["system.m4a"])
+}

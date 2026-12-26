@@ -136,7 +136,7 @@ struct NotesPanelView: View {
     @State private var tab = "notes"
     @State private var searchQuery = ""
     @State private var showSearch = false
-    @State private var searchHits: [SearchHit] = []
+    @FocusState private var searchFocused: Bool
     @State private var following = true
     @State private var highlightedLineId: String?
 
@@ -419,47 +419,48 @@ struct NotesPanelView: View {
                 TextField("搜索原句、译文或中文音近词…", text: $searchQuery)
                     .textFieldStyle(.roundedBorder)
                     .font(.caption)
-                    .onChange(of: searchQuery) { _, val in
-                        guard let sid = activeSession?.id else { return }
-                        Task {
-                            searchHits = (try? await model.backend.search(query: val, sessionId: sid)) ?? []
-                        }
-                    }
+                    .focused($searchFocused)
+                    .onAppear { searchFocused = true }
                 Button("关闭") {
                     showSearch = false
                     searchQuery = ""
-                    searchHits = []
                 }
                 .buttonStyle(.borderless)
                 .font(.caption)
             }
-            if !searchHits.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(searchHits.prefix(6)) { hit in
-                            Button {
-                                following = false
-                                highlightedLineId = hit.lineId
-                                tab = "transcript"
-                            } label: {
-                                HStack(spacing: 4) {
-                                    if let t = hit.t {
-                                        Text(AppModel.formatClock(t)).monospacedDigit()
+            if let session = activeSession {
+                MeetingSearchResults(backend: model.backend, query: searchQuery, sessionId: session.id) { hits, query in
+                    ScrollView(.horizontal) {
+                        LazyHStack(spacing: 6) {
+                            ForEach(hits) { hit in
+                                Button {
+                                    highlightedLineId = hit.targetLine(in: session.lines)
+                                    following = highlightedLineId == nil
+                                    tab = highlightedLineId == nil ? "notes" : "transcript"
+                                    if let t = hit.t, session.endedAt != nil {
+                                        model.playOrSeek(sessionId: session.id, at: t)
                                     }
-                                    if hit.homophoneMatch {
-                                        Text("音近").foregroundStyle(Color(hex: 0xE8552B))
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        if let t = hit.t {
+                                            Text(AppModel.formatClock(t)).monospacedDigit()
+                                        }
+                                        if hit.homophoneMatch {
+                                            Text("音近").foregroundStyle(Color(hex: 0xE8552B))
+                                        }
+                                        Text(hit.preview(for: query)).lineLimit(1).frame(maxWidth: 320)
                                     }
-                                    Text(hit.text).lineLimit(1)
+                                    .font(.caption2)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Color.white)
+                                    .clipShape(RoundedRectangle(cornerRadius: 6))
                                 }
-                                .font(.caption2)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(Color.white)
-                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                                .buttonStyle(.plain)
                             }
-                            .buttonStyle(.plain)
                         }
                     }
+                    .frame(height: 32)
                 }
             }
         }

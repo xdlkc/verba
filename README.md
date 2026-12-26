@@ -20,12 +20,13 @@ English | [简体中文](./README.zh-CN.md)
    - Anti-capture floating notes window (`sharingType = .none` by default) adapts cleanly across narrow, card, and two-column layouts.
    - Live phonetic confirmation bar asks to learn misheard terms into your persistent custom vocabulary.
 3. **Meeting Archive, Phonetic Search & Audio Sync**:
-   - Searches past transcripts and notes with Mandarin pinyin homophone matching (flagged with `[音近]`).
+   - Search meeting titles, transcripts, translations, discussion points, decisions, task owners, and terms. Mandarin homophone matches use whole syllables and carry the `[音近]` label.
    - Built-in audio playback (`system.m4a`) with speed cycling (`1.0x`, `1.25x`, `1.5x`, `2.0x`); click any timestamp or search hit to jump directly to that moment in the recording.
    - Click any speaker badge to reassign that line or name a voice throughout the session, including in older transcripts. Notes can fill an unnamed voice from an unambiguous introduction or direct address. Scrolling back pauses live following. Use the return-to-latest button to resume.
 4. **Local Media Import & Obsidian Vault Sync**:
    - Imports `.m4a`, `.mp3`, `.wav`, `.mp4`, `.mov`, and other AVFoundation audio/video files for on-device transcription, Loom translation, and note generation. Import scans for pauses, uses a low-energy cut for uninterrupted speech, and keeps the original media timestamp and acoustic speaker ID for each segment.
    - Automatically discovers local Obsidian Vaults and exports Markdown with YAML frontmatter or bilingual `.srt` subtitles to your selected folder.
+   - If you edit an exported note in Obsidian, Verba keeps your edits. When the meeting changes, it saves a separate version and adds a number if the filename is taken. It also preserves differing notes from older indexes that lack a content hash.
 
 ## Architecture
 

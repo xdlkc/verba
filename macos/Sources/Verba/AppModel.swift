@@ -206,7 +206,8 @@ final class AppModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
                     sessions = state.sessions
                     liveSession = state.liveSession
                     listening = state.listening
-                    if let sid = selectedSessionId, let refreshed = try? await backend.getSession(id: sid) {
+                    if let sid = selectedSessionId, let refreshed = try? await backend.getSession(id: sid),
+                       selectedSessionId == sid {
                         selectedSession = refreshed
                     } else if selectedSessionId == nil, let first = sessions.first?.id {
                         await selectSession(first)
@@ -408,6 +409,8 @@ final class AppModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
         let hadAudio = await router.finishSession()
         if let activeId, hadAudio {
             _ = try? await backend.setHasAudio(id: activeId, hasAudio: true)
+        } else if let activeId, sessionAudioURL(id: activeId)?.pathExtension == "caf" {
+            lastError = "录音合成失败。已保留原始音轨，请查看会议文件夹。"
         }
 
         do {
@@ -475,13 +478,19 @@ final class AppModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     // MARK: - Sessions, Notes, Fixes, Settings & Loom
 
-    func selectSession(_ id: String) async {
+    @discardableResult
+    func selectSession(_ id: String) async -> SessionDetail? {
         selectedSessionId = id
         do {
             let s = try await backend.getSession(id: id)
-            if selectedSessionId == id { selectedSession = s }
+            guard selectedSessionId == id else { return nil }
+            selectedSession = s
+            return s
         } catch {
+            guard selectedSessionId == id else { return nil }
+            selectedSessionId = selectedSession?.id
             lastError = error.localizedDescription
+            return nil
         }
     }
 
@@ -493,8 +502,13 @@ final class AppModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     func deleteSession(id: String) async {
+        do {
+            try await backend.deleteSession(id: id)
+        } catch {
+            lastError = "删除失败，请重试。\(error.localizedDescription)"
+            return
+        }
         if playingSessionId == id { stopPlayback() }
-        try? await backend.deleteSession(id: id)
         if selectedSessionId == id {
             selectedSessionId = nil
             selectedSession = nil
@@ -573,8 +587,8 @@ final class AppModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
     }
 
-    func syncExportFolder() async -> ExportIndex? {
-        try? await backend.syncExport(folder: settings.exportFolder)
+    func syncExportFolder() async throws -> ExportIndex {
+        try await backend.syncExport(folder: settings.exportFolder)
     }
 
     // MARK: - File Import
@@ -628,11 +642,7 @@ final class AppModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
     func sessionAudioURL(id: String) -> URL? {
         guard !dataDir.isEmpty else { return nil }
         let base = URL(fileURLWithPath: dataDir).appendingPathComponent("Sessions/\(id)")
-        let m4a = base.appendingPathComponent("system.m4a")
-        if FileManager.default.fileExists(atPath: m4a.path) { return m4a }
-        let caf = base.appendingPathComponent("system.caf")
-        if FileManager.default.fileExists(atPath: caf.path) { return caf }
-        return nil
+        return AudioFileWriter.playbackURL(in: base)
     }
 
     func playOrSeek(sessionId: String, at seconds: Double? = nil) {
@@ -659,7 +669,11 @@ final class AppModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
             playbackTime = p.currentTime
         }
         p.rate = playbackRate
-        p.play()
+        guard p.play() else {
+            stopPlayback()
+            lastError = "无法开始播放录音。请检查文件和音频输出设备。"
+            return
+        }
         isPlaying = true
         startPlaybackTimer()
     }
@@ -671,10 +685,7 @@ final class AppModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
                 isPlaying = false
                 playbackTimer?.invalidate()
             } else {
-                p.rate = playbackRate
-                p.play()
-                isPlaying = true
-                startPlaybackTimer()
+                playOrSeek(sessionId: sessionId)
             }
         } else {
             playOrSeek(sessionId: sessionId, at: 0)
@@ -712,8 +723,9 @@ final class AppModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
                 guard let self, let p = self.player else { return }
                 self.playbackTime = p.currentTime
                 self.playbackDuration = p.duration
-                if !p.isPlaying && self.isPlaying {
+                if !p.isPlaying {
                     self.isPlaying = false
+                    self.playbackTimer?.invalidate()
                 }
             }
         }
@@ -721,9 +733,9 @@ final class AppModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         Task { @MainActor [weak self] in
-            self?.isPlaying = false
-            self?.playbackTimer?.invalidate()
-            self?.playbackTime = 0
+            guard let self, self.player === player else { return }
+            self.stopPlayback()
+            if !flag { self.lastError = "录音播放中断。请检查音频文件。" }
         }
     }
 

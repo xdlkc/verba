@@ -13,6 +13,8 @@ struct SettingsView: View {
     @State private var batchVocabText = ""
     @State private var showBatchImport = false
     @State private var syncStatusText = ""
+    @State private var syncFailed = false
+    @State private var syncing = false
 
     var body: some View {
         TabView(selection: $selectedTab) {
@@ -443,16 +445,25 @@ struct SettingsView: View {
                     HStack {
                         Button("立即同步已结束会议") {
                             Task {
-                                if let idx = await model.syncExportFolder() {
+                                syncing = true
+                                defer { syncing = false }
+                                syncFailed = false
+                                syncStatusText = "正在同步…"
+                                do {
+                                    let idx = try await model.syncExportFolder()
                                     syncStatusText = "已同步 \(idx.files.count) 份笔记"
-                                } else {
-                                    syncStatusText = "请先选择目标文件夹"
+                                } catch {
+                                    syncFailed = true
+                                    syncStatusText = model.settings.exportFolder.isEmpty
+                                        ? "请先选择目标文件夹"
+                                        : "同步失败。\(error.localizedDescription)"
                                 }
                             }
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(Color(hex: 0xE8552B))
                         .controlSize(.small)
+                        .disabled(syncing)
 
                         if !model.settings.exportFolder.isEmpty {
                             Button("在访达中打开") {
@@ -463,7 +474,7 @@ struct SettingsView: View {
                         if !syncStatusText.isEmpty {
                             Text(syncStatusText)
                                 .font(.caption)
-                                .foregroundStyle(Color(hex: 0x16A34A))
+                                .foregroundStyle(syncFailed ? Color.red : Color.secondary)
                         }
                     }
                 }

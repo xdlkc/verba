@@ -636,19 +636,25 @@ final class BackendClient {
         return try await request("POST", path: "api/import/\(sessionId)/finish", body: Body(generateNotes: generateNotes, translateAll: translateAll))
     }
 
-    func search(query: String, sessionId: String? = nil) async throws -> [SearchHit] {
+    func searchURL(query: String, sessionId: String?) -> URL {
         var comps = URLComponents(url: baseURL.appendingPathComponent("api/search"), resolvingAgainstBaseURL: false)!
         var items = [URLQueryItem(name: "q", value: query)]
         if let sessionId { items.append(URLQueryItem(name: "session_id", value: sessionId)) }
         comps.queryItems = items
-        let (data, _) = try await session.data(from: comps.url!)
+        // Axum's form decoder treats an unescaped + as whitespace (for example, C++).
+        comps.percentEncodedQuery = comps.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        return comps.url!
+    }
+
+    func search(query: String, sessionId: String? = nil) async throws -> [SearchHit] {
+        let data = try await send(URLRequest(url: searchURL(query: query, sessionId: sessionId)))
         return try decoder.decode([SearchHit].self, from: data)
     }
 
     func exportSession(id: String, format: String) async throws -> String {
         var comps = URLComponents(url: baseURL.appendingPathComponent("api/sessions/\(id)/export"), resolvingAgainstBaseURL: false)!
         comps.queryItems = [URLQueryItem(name: "format", value: format)]
-        let (data, _) = try await session.data(from: comps.url!)
+        let data = try await send(URLRequest(url: comps.url!))
         return String(decoding: data, as: UTF8.self)
     }
 
@@ -676,11 +682,21 @@ final class BackendClient {
             req.httpBody = jsonData
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
+        return try await send(req)
+    }
+
+    private func send(_ req: URLRequest) async throws -> Data {
         let (data, resp) = try await session.data(for: req)
-        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+        return try Self.checkedResponse(data, response: resp)
+    }
+
+    static func checkedResponse(_ data: Data, response: URLResponse) throws -> Data {
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        if !(200..<300).contains(http.statusCode) {
             let msg = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
                 ?? String(decoding: data, as: UTF8.self)
-            throw NSError(domain: "VerbaBackend", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: msg])
+            let reason = msg.isEmpty ? HTTPURLResponse.localizedString(forStatusCode: http.statusCode) : msg
+            throw NSError(domain: "VerbaBackend", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: reason])
         }
         return data
     }

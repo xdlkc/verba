@@ -322,6 +322,14 @@ impl SessionStore {
         self.folder(id).join("system.m4a")
     }
 
+    fn has_recording(&self, id: &str) -> bool {
+        // CAF tracks are the originals kept if the final mix fails or the app exits.
+        let folder = self.folder(id);
+        ["system.m4a", "system.caf", "room.caf", "system.aac", "room.m4a"]
+            .iter()
+            .any(|name| folder.join(name).is_file())
+    }
+
     pub fn reload(&mut self) {
         let mut out = Vec::new();
         if let Ok(entries) = fs::read_dir(&self.root) {
@@ -336,11 +344,7 @@ impl SessionStore {
                                     + chrono::Duration::milliseconds((extra_secs * 1000.0) as i64),
                             );
                         }
-                        if self.system_audio_path(&session.id).exists()
-                            || self.folder(&session.id).join("system.aac").exists()
-                        {
-                            session.has_audio = true;
-                        }
+                        session.has_audio = self.has_recording(&session.id);
                         out.push(session);
                     }
             }
@@ -392,9 +396,7 @@ impl SessionStore {
         let Some(id) = self.live_id.take() else {
             return Ok(None);
         };
-        let has_audio = self.system_audio_path(&id).exists()
-            || self.folder(&id).join("system.aac").exists()
-            || self.folder(&id).join("room.m4a").exists();
+        let has_audio = self.has_recording(&id);
         let Some(idx) = self.sessions.iter().position(|s| s.id == id) else {
             return Ok(None);
         };
@@ -546,8 +548,12 @@ impl SessionStore {
         let Some(idx) = self.sessions.iter().position(|s| s.id == id) else {
             return Ok(false);
         };
+        if let Err(error) = fs::remove_dir_all(self.folder(id))
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error.into());
+        }
         self.sessions.remove(idx);
-        let _ = fs::remove_dir_all(self.folder(id));
         Ok(true)
     }
 
@@ -580,6 +586,39 @@ pub fn format_date_ymd_hm(dt: DateTime<Utc>) -> String {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn failed_audio_mix_preserves_untranscribed_source_recordings() {
+        for name in ["system.caf", "room.caf"] {
+            let dir = TempDir::new().unwrap();
+            let mut store = SessionStore::open(dir.path());
+            let session = store.begin(true).unwrap();
+            let recording = store.folder(&session.id).join(name);
+            fs::write(&recording, b"unmixed audio").unwrap();
+            assert!(store.end(true).unwrap().is_some_and(|s| s.has_audio));
+            assert_eq!(fs::read(&recording).unwrap(), b"unmixed audio");
+            let reopened = SessionStore::open(dir.path());
+            assert!(reopened.get(&session.id).unwrap().has_audio);
+        }
+    }
+
+    #[test]
+    fn failed_deletion_preserves_the_entry_for_retry() {
+        let dir = TempDir::new().unwrap();
+        let mut store = SessionStore::open(dir.path());
+        let session = store.begin_import("demo.wav", "demo.wav", None, 10.0).unwrap();
+        let folder = store.folder(&session.id);
+        let moved = dir.path().join("moved");
+        fs::rename(&folder, &moved).unwrap();
+        fs::write(&folder, b"not a directory").unwrap();
+        assert!(store.delete(&session.id).is_err());
+        assert!(store.get(&session.id).is_some());
+        fs::remove_file(&folder).unwrap();
+        fs::rename(&moved, &folder).unwrap();
+        assert!(store.delete(&session.id).unwrap());
+        assert!(!folder.exists());
+        assert!(store.get(&session.id).is_none());
+    }
 
     #[test]
     fn session_crud_and_reload() {

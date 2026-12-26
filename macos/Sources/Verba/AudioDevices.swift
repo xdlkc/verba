@@ -627,42 +627,45 @@ final class AudioFileWriter {
         roomFile = nil
 
         let fm = FileManager.default
-        let hasSys = fm.fileExists(atPath: systemCAF.path)
-        let hasRoom = fm.fileExists(atPath: roomCAF.path)
-        guard hasSys || hasRoom else { return false }
+        let tracks = [systemCAF, roomCAF].filter { fm.fileExists(atPath: $0.path) }
+        guard !tracks.isEmpty else { return false }
 
+        // Publish a mix only after all original tracks were included successfully.
         let comp = AVMutableComposition()
-        if hasSys {
-            let asset = AVURLAsset(url: systemCAF)
-            if let track = try? await asset.loadTracks(withMediaType: .audio).first,
-               let dst = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
-                let dur = (try? await asset.load(.duration)) ?? .zero
-                try? dst.insertTimeRange(CMTimeRange(start: .zero, duration: dur), of: track, at: .zero)
+        do {
+            for url in tracks {
+                let asset = AVURLAsset(url: url)
+                guard let track = try await asset.loadTracks(withMediaType: .audio).first,
+                      let dst = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+                else { return false }
+                let duration = try await asset.load(.duration)
+                guard duration.isNumeric, duration > .zero else { return false }
+                try dst.insertTimeRange(CMTimeRange(start: .zero, duration: duration), of: track, at: .zero)
             }
-        }
-        if hasRoom {
-            let asset = AVURLAsset(url: roomCAF)
-            if let track = try? await asset.loadTracks(withMediaType: .audio).first,
-               let dst = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
-                let dur = (try? await asset.load(.duration)) ?? .zero
-                try? dst.insertTimeRange(CMTimeRange(start: .zero, duration: dur), of: track, at: .zero)
-            }
-        }
 
-        try? fm.removeItem(at: finalM4A)
-        guard let exporter = AVAssetExportSession(asset: comp, presetName: AVAssetExportPresetAppleM4A) else {
+            guard let exporter = AVAssetExportSession(asset: comp, presetName: AVAssetExportPresetAppleM4A)
+            else { return false }
+            let temporary = folder.appendingPathComponent("mix-\(UUID().uuidString).m4a")
+            defer { try? fm.removeItem(at: temporary) }
+            exporter.outputURL = temporary
+            exporter.outputFileType = .m4a
+            await exporter.export()
+            guard exporter.status == .completed else { return false }
+            try fm.moveItem(at: temporary, to: finalM4A)
+        } catch {
             return false
         }
-        exporter.outputURL = finalM4A
-        exporter.outputFileType = .m4a
-        await exporter.export()
 
-        let ok = exporter.status == .completed && fm.fileExists(atPath: finalM4A.path)
-        if ok {
-            try? fm.removeItem(at: systemCAF)
-            try? fm.removeItem(at: roomCAF)
+        for url in tracks { try? fm.removeItem(at: url) }
+        return true
+    }
+
+    static func playbackURL(in folder: URL) -> URL? {
+        for filename in ["system.m4a", "system.caf", "room.caf", "system.aac", "room.m4a"] {
+            let url = folder.appendingPathComponent(filename)
+            if FileManager.default.fileExists(atPath: url.path) { return url }
         }
-        return ok
+        return nil
     }
 }
 

@@ -6,7 +6,6 @@ struct MainRecordsView: View {
     @ObservedObject var model: AppModel
 
     @State private var searchQuery = ""
-    @State private var searchHits: [SearchHit] = []
     @State private var editingTitle = false
     @State private var draftTitle = ""
     @State private var highlightedLineId: String?
@@ -29,11 +28,6 @@ struct MainRecordsView: View {
             detailPane
         }
         .background(Color(hex: 0xF3F4F6))
-        .onChange(of: model.selectedSessionId) { _, newId in
-            if let newId {
-                Task { await model.selectSession(newId) }
-            }
-        }
         .sheet(item: $fixingLine) { line in
             fixLineSheet(line: line)
         }
@@ -113,29 +107,19 @@ struct MainRecordsView: View {
                     Image(systemName: "magnifyingglass")
                         .font(.caption)
                         .foregroundStyle(Color(hex: 0x6B7080))
-                    TextField("搜索纪要、原句（支持中文音近词）", text: $searchQuery)
+                    TextField("搜索会议、纪要、原句或译文", text: $searchQuery)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12.5))
-                        .onChange(of: searchQuery) { _, val in
-                            let q = val.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if q.isEmpty {
-                                searchHits = []
-                            } else {
-                                Task {
-                                    searchHits = (try? await model.backend.search(query: q)) ?? []
-                                }
-                            }
-                        }
                     if !searchQuery.isEmpty {
                         Button {
                             searchQuery = ""
-                            searchHits = []
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.caption)
                                 .foregroundStyle(Color(hex: 0x9CA3AF))
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("清空搜索")
                     }
                 }
                 .padding(.horizontal, 9)
@@ -199,20 +183,18 @@ struct MainRecordsView: View {
     }
 
     private var searchResultsList: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 6) {
-                if searchHits.isEmpty {
-                    Text("没有找到匹配记录")
-                        .font(.caption)
-                        .foregroundStyle(Color(hex: 0x6B7080))
-                        .padding(16)
-                } else {
-                    ForEach(searchHits) { hit in
+        MeetingSearchResults(backend: model.backend, query: searchQuery, sessionId: nil) { hits, query in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    ForEach(hits) { hit in
                         Button {
                             Task {
-                                await model.selectSession(hit.sessionId)
-                                following = false
-                                highlightedLineId = hit.lineId
+                                guard let session = await model.selectSession(hit.sessionId) else { return }
+                                highlightedLineId = hit.targetLine(in: session.lines)
+                                following = highlightedLineId == nil
+                                if let t = hit.t, session.endedAt != nil {
+                                    model.playOrSeek(sessionId: session.id, at: t)
+                                }
                             }
                         } label: {
                             VStack(alignment: .leading, spacing: 4) {
@@ -237,10 +219,12 @@ struct MainRecordsView: View {
                                             .foregroundStyle(Color(hex: 0x6B7080))
                                     }
                                 }
-                                Text(hit.text)
-                                    .font(.caption)
-                                    .foregroundStyle(Color(hex: 0x374151))
-                                    .lineLimit(2)
+                                if hit.kind != "title" {
+                                    Text(hit.preview(for: query))
+                                        .font(.caption)
+                                        .foregroundStyle(Color(hex: 0x374151))
+                                        .lineLimit(2)
+                                }
                             }
                             .padding(9)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -290,7 +274,7 @@ struct MainRecordsView: View {
     private func sessionRow(_ s: SessionSummary) -> some View {
         let selected = model.selectedSessionId == s.id
         return Button {
-            model.selectedSessionId = s.id
+            Task { await model.selectSession(s.id) }
             highlightedLineId = nil
             following = true
         } label: {
@@ -338,9 +322,11 @@ struct MainRecordsView: View {
         .contextMenu {
             if model.liveSession?.id != s.id {
                 Button("重命名…") {
-                    model.selectedSessionId = s.id
-                    draftTitle = s.displayTitle
-                    editingTitle = true
+                    Task {
+                        guard let selected = await model.selectSession(s.id) else { return }
+                        draftTitle = selected.displayTitle
+                        editingTitle = true
+                    }
                 }
                 Button("删除记录", role: .destructive) {
                     confirmDeleteId = s.id
@@ -354,9 +340,10 @@ struct MainRecordsView: View {
     private var detailPane: some View {
         Group {
             if let s = model.selectedSession {
+                let canPlay = s.hasAudio || model.sessionAudioURL(id: s.id) != nil
                 VStack(spacing: 0) {
                     detailHeader(s)
-                    if s.hasAudio || model.sessionAudioURL(id: s.id) != nil {
+                    if canPlay {
                         audioPlaybackBar(s)
                     }
                     Divider().opacity(0.4)
@@ -378,7 +365,7 @@ struct MainRecordsView: View {
                                         notes: notes,
                                         compact: false,
                                         onJumpToTime: { sec in
-                                            if s.hasAudio || model.sessionAudioURL(id: s.id) != nil {
+                                            if canPlay {
                                                 model.playOrSeek(sessionId: s.id, at: sec)
                                             }
                                             if let line = s.lines.min(by: { abs($0.t - sec) < abs($1.t - sec) }) {
@@ -405,7 +392,7 @@ struct MainRecordsView: View {
                         }
                         .frame(minWidth: 320, idealWidth: 420)
 
-                        transcriptScrollView(s)
+                        transcriptScrollView(s, canPlay: canPlay)
                             .frame(minWidth: 320)
                     }
                 }
@@ -534,10 +521,16 @@ struct MainRecordsView: View {
             Menu {
                 Button("复制 Markdown 纪要和记录") {
                     Task {
-                        if let md = try? await model.backend.exportSession(id: s.id, format: "markdown") {
+                        do {
+                            let md = try await model.backend.exportSession(id: s.id, format: "markdown")
                             NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(md, forType: .string)
-                            showToast("已复制 Markdown")
+                            if NSPasteboard.general.setString(md, forType: .string) {
+                                showToast("已复制 Markdown")
+                            } else {
+                                model.lastError = "无法写入剪贴板。请重试。"
+                            }
+                        } catch {
+                            model.lastError = "复制失败。\(error.localizedDescription)"
                         }
                     }
                 }
@@ -550,8 +543,12 @@ struct MainRecordsView: View {
                 if model.settings.exportEnabled {
                     Button("立即同步到 Obsidian / 导出文件夹") {
                         Task {
-                            _ = await model.syncExportFolder()
-                            showToast("已同步文件夹")
+                            do {
+                                let index = try await model.syncExportFolder()
+                                showToast("已同步 \(index.files.count) 份笔记")
+                            } catch {
+                                model.lastError = "同步失败。\(error.localizedDescription)"
+                            }
                         }
                     }
                 }
@@ -610,7 +607,7 @@ struct MainRecordsView: View {
             Button {
                 model.cyclePlaybackRate()
             } label: {
-                Text(String(format: "%.2gx", model.playbackRate))
+                Text(String(format: "%.3gx", model.playbackRate))
                     .font(.caption2.monospacedDigit().weight(.semibold))
                     .padding(.horizontal, 7)
                     .padding(.vertical, 3)
@@ -624,7 +621,7 @@ struct MainRecordsView: View {
         .background(Color(hex: 0xFAFAFB))
     }
 
-    private func transcriptScrollView(_ s: SessionDetail) -> some View {
+    private func transcriptScrollView(_ s: SessionDetail, canPlay: Bool) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 10) {
@@ -646,7 +643,7 @@ struct MainRecordsView: View {
                     }
 
                     ForEach(s.lines) { line in
-                        transcriptLineCard(s, line)
+                        transcriptLineCard(s, line, canPlay: canPlay)
                             .id(line.id)
                     }
 
@@ -705,7 +702,7 @@ struct MainRecordsView: View {
                     proxy.scrollTo("live-draft", anchor: .bottom)
                 }
             }
-            .onChange(of: highlightedLineId) { _, target in
+            .onChange(of: highlightedLineId, initial: true) { _, target in
                 if let target {
                     withAnimation { proxy.scrollTo(target, anchor: .center) }
                 }
@@ -720,9 +717,8 @@ struct MainRecordsView: View {
         .background(Color(hex: 0xF3F4F6))
     }
 
-    private func transcriptLineCard(_ s: SessionDetail, _ line: TranscriptLine) -> some View {
+    private func transcriptLineCard(_ s: SessionDetail, _ line: TranscriptLine, canPlay: Bool) -> some View {
         let isHighlighted = highlightedLineId == line.id
-        let canPlay = s.hasAudio || model.sessionAudioURL(id: s.id) != nil
 
         return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 8) {
@@ -846,12 +842,16 @@ struct MainRecordsView: View {
 
     private func exportFile(session: SessionDetail, format: String, ext: String) {
         Task {
-            guard let text = try? await model.backend.exportSession(id: session.id, format: format) else { return }
-            let panel = NSSavePanel()
-            panel.nameFieldStringValue = "\(session.displayTitle).\(ext)"
-            if panel.runModal() == .OK, let url = panel.url {
-                try? text.write(to: url, atomically: true, encoding: .utf8)
-                showToast("已导出 .\(ext)")
+            do {
+                let text = try await model.backend.exportSession(id: session.id, format: format)
+                let panel = NSSavePanel()
+                panel.nameFieldStringValue = "\(session.displayTitle).\(ext)"
+                if panel.runModal() == .OK, let url = panel.url {
+                    try text.write(to: url, atomically: true, encoding: .utf8)
+                    showToast("已导出 .\(ext)")
+                }
+            } catch {
+                model.lastError = "导出失败。\(error.localizedDescription)"
             }
         }
     }
